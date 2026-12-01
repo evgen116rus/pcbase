@@ -1,7 +1,11 @@
 // pcbase.cpp - база компьютеров из репортов AIDA64, графический интерфейс (Win32, C++17)
 // Сборка: см. .github/workflows/build.yml
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -110,7 +114,21 @@ void saveCfg() {
 
 // ---------- база SQLite ----------
 static const wchar_t* DBMARK = L"#pcbase v3";
-string dbPathUtf8() { return toUtf8(fs::path(cfg.db).wstring()); }
+// SQLite-файл всегда располагается рядом с исполняемым файлом pcbase.exe.
+// Если в pcbase.ini задан относительный путь к БД, он также считается
+// относительно каталога программы, а не текущего рабочего каталога.
+fs::path executableDirectory() {
+    vector<wchar_t> path(32768);
+    DWORD length = GetModuleFileNameW(nullptr, path.data(), (DWORD)path.size());
+    if (length == 0 || length >= path.size()) return fs::current_path();
+    return fs::path(wstring(path.data(), length)).parent_path();
+}
+fs::path databasePath() {
+    fs::path path(cfg.db);
+    if (path.is_relative()) path = executableDirectory() / path;
+    return path.lexically_normal();
+}
+string dbPathUtf8() { return toUtf8(databasePath().wstring()); }
 void loadDb() {
     db.clear(); sqlite3* sql=nullptr;
     if(sqlite3_open(dbPathUtf8().c_str(), &sql)!=SQLITE_OK) { if(sql) sqlite3_close(sql); return; }
