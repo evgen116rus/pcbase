@@ -1,7 +1,11 @@
 // pcbase.cpp - база компьютеров из репортов AIDA64, графический интерфейс (Win32, C++17)
 // Сборка: см. .github/workflows/build.yml
+#ifndef UNICODE
 #define UNICODE
+#endif
+#ifndef _UNICODE
 #define _UNICODE
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
