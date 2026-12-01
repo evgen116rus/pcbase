@@ -811,13 +811,14 @@ LRESULT CALLBACK InputProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
             return h2;
         };
         mk2(L"STATIC", L"Имя компьютера (hostname):", 0, 12, 12, 300, 20, 0);
-        c->edit = mk2(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 12, 36, 300, 24, 1, WS_EX_CLIENTEDGE);
+        c->edit = mk2(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 12, 36, 300, 24, 100, WS_EX_CLIENTEDGE);   // id не должен совпадать с IDOK/IDCANCEL
         mk2(L"BUTTON", L"Добавить", BS_DEFPUSHBUTTON | WS_TABSTOP, 60, 74, 120, 28, IDOK);
         mk2(L"BUTTON", L"Отмена", BS_PUSHBUTTON | WS_TABSTOP, 192, 74, 120, 28, IDCANCEL);
         SetFocus(c->edit);
         return 0;
     }
     case WM_COMMAND:
+        if (HIWORD(wp) != BN_CLICKED) return 0;          // уведомления поля ввода (фокус, изменение) игнорируем
         if (LOWORD(wp) == IDOK) { c->result = clean(getText(c->edit)); c->ok = true; DestroyWindow(hw); }
         else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hw);
         return 0;
