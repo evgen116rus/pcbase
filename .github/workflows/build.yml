@@ -10,12 +10,21 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Install SQLite and MinGW toolchain in the Windows runner
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-sqlite3 mingw-w64-x86_64-winpthreads
+
       - name: Build pcbase.exe
-        shell: bash
+        shell: msys2 {0}
         run: |
           windres pcbase.rc -O coff -o pcbase_res.o
-          g++ -std=c++17 -O2 -static -mwindows pcbase.cpp pcbase_res.o -o pcbase.exe \
-            -lcomctl32 -lcomdlg32 -lshell32 -lole32 -liphlpapi -lws2_32
+          g++ -std=c++17 -O2 -static -municode -mwindows pcbase_sqlite_import.cpp pcbase_res.o -o pcbase.exe \
+            -lcomctl32 -lcomdlg32 -lshell32 -lole32 -liphlpapi -lws2_32 -lsqlite3
+
       - uses: actions/upload-artifact@v4
         with:
           name: pcbase
