@@ -22,7 +22,7 @@ jobs:
         shell: msys2 {0}
         run: |
           windres pcbase.rc -O coff -o pcbase_res.o
-          g++ -std=c++17 -O2 -static -municode -mwindows pcbase_sqlite_import.cpp pcbase_res.o -o pcbase.exe \
+          g++ -std=c++17 -O2 -static -municode -mwindows pcbase.cpp pcbase_res.o -o pcbase.exe \
             -lcomctl32 -lcomdlg32 -lshell32 -lole32 -liphlpapi -lws2_32 -lsqlite3
 
       - uses: actions/upload-artifact@v4
