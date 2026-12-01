@@ -24,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sqlite3.h>
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -44,7 +45,7 @@ static const int COLW[NF] = {170, 150, 120, 140, 110, 90, 100, 110, 200, 80, 220
     300, 150, 200, 100, 150, 90, 120, 220, 110, 150, 120, 220};
 typedef vector<S> Pc;
 
-struct Config { S reports = L"report", script = L"report.cmd", db = L"pcbase.tsv"; } cfg;
+struct Config { S reports = L"report", script = L"report.cmd", db = L"pcbase.sqlite"; } cfg;
 static const wchar_t* INI = L"pcbase.ini";
 vector<Pc> db;
 
@@ -107,63 +108,36 @@ void saveCfg() {
     f << toUtf8(t);
 }
 
-// ---------- база ----------
+// ---------- база SQLite ----------
 static const wchar_t* DBMARK = L"#pcbase v3";
+string dbPathUtf8() { return toUtf8(fs::path(cfg.db).wstring()); }
 void loadDb() {
-    db.clear();
-    wistringstream ss(decode(readFile(cfg.db))); S l;
-    bool first = true;
-    int ver = 1;
-    while (getline(ss, l)) {
-        if (!l.empty() && l.back() == L'\r') l.pop_back();
-        if (first) {
-            first = false;
-            if (l == DBMARK) { ver = 3; continue; }
-            if (l == L"#pcbase v2") { ver = 2; continue; }
-        }
-        if (l.empty()) continue;
-        Pc p; size_t a = 0;
-        while (true) {
-            size_t b = l.find(L'\t', a);
-            p.push_back(l.substr(a, b == S::npos ? S::npos : b - a));
-            if (b == S::npos) break;
-            a = b + 1;
-        }
-        if (ver == 3) { p.resize(NF); db.push_back(p); continue; }
-        if (ver == 2) {                      // v2 -> v3: добавился столбец «занято слотов» после частоты ОЗУ
-            p.resize(NF - 1);
-            Pc n(NF);
-            for (int k = 0; k < NF - 1; k++) n[k <= F_RAMFREQ ? k : k + 1] = p[k];
-            db.push_back(n);
-            continue;
-        }
-        // самый старый формат: имя, пользователь, инв.№, место, IP, ОС, ЦП, плата, память, видео, диски, дата, файл, ping
-        p.resize(14);
-        Pc n(NF);
-        n[F_NAME] = p[0]; n[F_FIO] = p[1]; n[F_INV] = p[2]; n[F_LOC] = p[3]; n[F_IP] = p[4];
-        n[F_OS] = p[5]; n[F_CPU] = p[6]; n[F_MB] = p[7]; n[F_GPU] = p[9]; n[F_DISKMODEL] = p[10];
-        n[F_DATE] = p[11]; n[F_FILE] = p[12]; n[F_PING] = p[13];
-        db.push_back(n);
+    db.clear(); sqlite3* sql=nullptr;
+    if(sqlite3_open(dbPathUtf8().c_str(), &sql)!=SQLITE_OK) { if(sql) sqlite3_close(sql); return; }
+    string create="CREATE TABLE IF NOT EXISTS computers (id INTEGER PRIMARY KEY AUTOINCREMENT";
+    for(int i=0;i<NF;i++) create += ", f"+to_string(i)+" TEXT NOT NULL DEFAULT ''";
+    create += ")"; sqlite3_exec(sql,create.c_str(),nullptr,nullptr,nullptr);
+    string query="SELECT "; for(int i=0;i<NF;i++){if(i)query+=",";query+="f"+to_string(i);} query+=" FROM computers ORDER BY id";
+    sqlite3_stmt* st=nullptr;
+    if(sqlite3_prepare_v2(sql,query.c_str(),-1,&st,nullptr)==SQLITE_OK){
+      while(sqlite3_step(st)==SQLITE_ROW){Pc p(NF);for(int i=0;i<NF;i++){const unsigned char* v=sqlite3_column_text(st,i);if(v)p[i]=decode(string((const char*)v));}db.push_back(p);}
+      sqlite3_finalize(st);
     }
+    sqlite3_close(sql);
 }
 void saveDb() {
-    S t = S(DBMARK) + L"\n";
-    for (auto& p : db) {
-        for (int i = 0; i < NF; i++) t += (i ? L"\t" : L"") + clean(p[i]);
-        t += L"\n";
-    }
-    ofstream f(cfg.db.c_str(), ios::binary);
-    f << toUtf8(t);
+    sqlite3* sql=nullptr; if(sqlite3_open(dbPathUtf8().c_str(),&sql)!=SQLITE_OK){if(sql)sqlite3_close(sql);return;}
+    string create="CREATE TABLE IF NOT EXISTS computers (id INTEGER PRIMARY KEY AUTOINCREMENT";
+    for(int i=0;i<NF;i++)create+=", f"+to_string(i)+" TEXT NOT NULL DEFAULT ''"; create+=")";
+    sqlite3_exec(sql,create.c_str(),nullptr,nullptr,nullptr); sqlite3_exec(sql,"BEGIN IMMEDIATE",nullptr,nullptr,nullptr);
+    sqlite3_exec(sql,"DELETE FROM computers",nullptr,nullptr,nullptr);
+    string q="INSERT INTO computers ("; for(int i=0;i<NF;i++){if(i)q+=",";q+="f"+to_string(i);} q+=") VALUES (";for(int i=0;i<NF;i++){if(i)q+=",";q+="?";}q+=")";
+    sqlite3_stmt* st=nullptr; if(sqlite3_prepare_v2(sql,q.c_str(),-1,&st,nullptr)==SQLITE_OK){
+      for(auto&p:db){sqlite3_reset(st);sqlite3_clear_bindings(st);for(int i=0;i<NF;i++){string v=toUtf8(clean(p[i]));sqlite3_bind_text(st,i+1,v.c_str(),-1,SQLITE_TRANSIENT);}sqlite3_step(st);}sqlite3_finalize(st);}
+    sqlite3_exec(sql,"COMMIT",nullptr,nullptr,nullptr);sqlite3_close(sql);
 }
-int findByName(const S& n) {
-    S ln = lower(n);
-    for (size_t i = 0; i < db.size(); i++) if (lower(db[i][F_NAME]) == ln) return (int)i;
-    return -1;
-}
-void sortDbByName() {
-    sort(db.begin(), db.end(), [](const Pc& a, const Pc& b) { return lower(a[F_NAME]) < lower(b[F_NAME]); });
-}
-
+int findByName(const S& n) { S ln=lower(n);for(size_t i=0;i<db.size();i++)if(lower(db[i][F_NAME])==ln)return (int)i;return -1; }
+void sortDbByName() { sort(db.begin(),db.end(),[](const Pc&a,const Pc&b){return lower(a[F_NAME])<lower(b[F_NAME]);}); }
 // ---------- разбор репорта AIDA64 ----------
 S fileDate(const fs::path& p) {
     struct _stat64 st;
@@ -346,7 +320,7 @@ bool pingHost(const S& hostIn) {
 
 // ---------- GUI ----------
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
-       ID_PING_SEL, ID_PING_ALL, ID_EXPORT, ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO,
+       ID_PING_SEL, ID_PING_ALL, ID_EXPORT, ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_IMPORT_LIST,
        ID_EDIT0 = 200 };   // ID_EDIT0 + номер поля ввода
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
            WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5;
@@ -359,7 +333,7 @@ static const wchar_t* EDL[8] = {L"Подразделение, код:", L"Ф.И.
 
 HWND hMain, hList, hReports, hScript, hSearch, hInfo, hStatus, hEd[8], lblEd[8];
 HWND lblRep, lblScr, lblSearch, grpEdit, grpInfo, chkConsole;
-HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnExport, btnSave, btnAdd, btnDel;
+HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnExport, btnSave, btnAdd, btnDel, btnImportList;
 HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
 int sortCol = 0;
@@ -397,7 +371,7 @@ void syncCfg() {
 }
 void setBusy(bool b) {
     busy = b;
-    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnExport, btnAdd, btnDel})
+    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnExport, btnAdd, btnDel, btnImportList})
         EnableWindow(h, !b);
 }
 vector<int> selectedRows() {
@@ -480,7 +454,8 @@ void layout(int w, int h) {
     MoveWindow(btnPingSel, 475, 76, 130, 28, TRUE);
     MoveWindow(btnPingAll, 610, 76, 100, 28, TRUE);
     MoveWindow(btnExport, 715, 76, 110, 28, TRUE);
-    MoveWindow(chkConsole, 835, 80, 170, 22, TRUE);
+    MoveWindow(btnImportList, 830, 76, 150, 28, TRUE);
+    MoveWindow(chkConsole, 985, 80, 170, 22, TRUE);
     MoveWindow(lblSearch, w - 250, 82, 45, 20, TRUE);
     MoveWindow(hSearch, w - 200, 78, 190, 24, TRUE);
     int panelH = 172, listY = 112, statusH = 22;
@@ -739,6 +714,7 @@ void pingWorker(HWND hw, vector<S> names, vector<S> ips) {
 }
 
 // ---- действия ----
+bool validHost(const S& h);
 void startReport(const vector<S>& hosts) {
     syncCfg();
     fs::path sp = fs::absolute(fs::path(cfg.script));
@@ -772,6 +748,68 @@ void doImport() {
     refreshList();
     setStatus(msg);
 }
+// Импорт списка hostname из TXT/CSV: допускается заголовок, разделитель ; , или таб.
+vector<S> parseCsvLine(const S& line, wchar_t delim) { vector<S> out; S cell; bool quote=false; for(size_t i=0;i<line.size();i++){wchar_t c=line[i];if(c==L'"'){if(quote&&i+1<line.size()&&line[i+1]==L'"'){cell+=c;i++;}else quote=!quote;}else if(c==delim&&!quote){out.push_back(trim(cell));cell.clear();}else cell+=c;}out.push_back(trim(cell));return out; }
+void doImportList(){
+ OPENFILENAMEW o{}; wchar_t fn[MAX_PATH]=L"";
+ o.lStructSize=sizeof o; o.hwndOwner=hMain;
+ o.lpstrFilter=L"Списки ПК (*.txt;*.csv)\0*.txt;*.csv\0Все файлы\0*.*\0";
+ o.lpstrFile=fn; o.nMaxFile=MAX_PATH; o.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;
+ if(!GetOpenFileNameW(&o)) return;
+ S content=decode(readFile(fn)); wistringstream ss(content); S line;
+ int added=0, updated=0, skipped=0; bool first=true, hasHeader=false;
+ wchar_t delim=L';'; vector<int> mapping(NF,-1); int namecol=0;
+ auto norm=[](S x){ x=lower(trim(x)); for(auto&c:x) if(c==L'_'||c==L'-') c=L' '; return x; };
+ auto aliases=[&](int field)->vector<S>{
+   switch(field){
+    case F_DEPT:return {L"подразделение",L"подразделение код",L"department",L"dept"};
+    case F_FIO:return {L"фио",L"ф и о",L"сотрудник",L"employee",L"name person"};
+    case F_POS:return {L"должность",L"position",L"job",L"title"};
+    case F_LOC:return {L"местоположение",L"место",L"location",L"room"};
+    case F_PHONE:return {L"телефон",L"phone",L"telephone"};
+    case F_INV:return {L"инв №",L"инв. №",L"инвентарный номер",L"inventory",L"inventory number",L"inv"};
+    case F_SERIAL:return {L"серийный №",L"серийный номер",L"serial",L"serial number"};
+    case F_NAME:return {L"имя пк",L"имя компьютера",L"hostname",L"computer",L"computer name",L"pc",L"host"};
+    case F_IP:return {L"ip",L"ip адрес",L"ip address",L"адрес ip",L"ip-адрес"};
+    default:return {};
+   }
+ };
+ while(getline(ss,line)){
+   line=trim(line); if(line.empty())continue;
+   if(first){
+     first=false;
+     int commas=count(line.begin(),line.end(),L','), semis=count(line.begin(),line.end(),L';'), tabs=count(line.begin(),line.end(),L'\t');
+     delim=(tabs>semis&&tabs>commas)?L'\t':(commas>semis?L',':L';');
+     auto cols=parseCsvLine(line,delim); bool recognized=false;
+     for(size_t k=0;k<cols.size();k++){
+       S h=norm(cols[k]);
+       for(int f:{F_DEPT,F_FIO,F_POS,F_LOC,F_PHONE,F_INV,F_SERIAL,F_NAME,F_IP}){
+         for(auto a:aliases(f)) if(h==norm(a)){mapping[f]=(int)k;recognized=true;break;}
+       }
+     }
+     hasHeader=recognized;
+     if(hasHeader){namecol=mapping[F_NAME]>=0?mapping[F_NAME]:0; if(mapping[F_NAME]<0) mapping[F_NAME]=namecol; continue;}
+     mapping[F_NAME]=0; namecol=0;
+   }
+   auto cols=parseCsvLine(line,delim); if(cols.empty())continue;
+   Pc p(NF); bool bad=false;
+   for(int f:{F_DEPT,F_FIO,F_POS,F_LOC,F_PHONE,F_INV,F_SERIAL,F_NAME,F_IP}){
+     int col=hasHeader?mapping[f]:(f==F_NAME?0:-1);
+     if(col>=0){if((size_t)col>=cols.size()){if(f==F_NAME)bad=true;continue;}p[f]=clean(cols[col]);}
+   }
+   if(p[F_NAME].empty()||!validHost(p[F_NAME])){skipped++;continue;}
+   int ix=findByName(p[F_NAME]);
+   if(ix>=0){
+     // При повторном импорте обновляем только непустые значения из CSV.
+     bool changed=false; for(int f:{F_DEPT,F_FIO,F_POS,F_LOC,F_PHONE,F_INV,F_SERIAL,F_NAME,F_IP})
+       if(!p[f].empty()&&db[ix][f]!=p[f]){db[ix][f]=p[f];changed=true;}
+     if(changed)updated++;else skipped++;
+   }else{db.push_back(p);added++;}
+ }
+ sortDbByName(); saveDb(); SetWindowTextW(hSearch,L""); refreshList();
+ info(L"Импорт CSV/TXT завершён. Добавлено: "+to_wstring(added)+L", обновлено: "+to_wstring(updated)+L", пропущено: "+to_wstring(skipped));
+}
+
 void doPing(bool all) {
     syncCfg();
     vector<S> names, ips;
@@ -941,6 +979,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         btnPingSel = mkBtn(L"Ping выбранных", ID_PING_SEL);
         btnPingAll = mkBtn(L"Ping всех", ID_PING_ALL);
         btnExport = mkBtn(L"Экспорт CSV", ID_EXPORT);
+        btnImportList = mkBtn(L"Импорт списка TXT/CSV", ID_IMPORT_LIST);
         chkConsole = mk(L"BUTTON", L"Репорт в окне консоли", BS_AUTOCHECKBOX | WS_TABSTOP, ID_CONSOLE);
         lblSearch = mkLbl(L"Поиск:");
         hSearch = mkEdit(ID_SEARCH);
@@ -999,6 +1038,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_PING_SEL: doPing(false); break;
         case ID_PING_ALL: doPing(true); break;
         case ID_EXPORT: doExport(); break;
+        case ID_IMPORT_LIST: doImportList(); break;
         case ID_SAVE: doSave(); break;
         case ID_ADD: doAdd(); break;
         case ID_DEL: doDel(); break;
