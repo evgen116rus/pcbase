@@ -1091,7 +1091,7 @@ void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
             case 0: break;
             case 1: why = L"нет ответа на ping"; break;
             case 2: why = L"нет доступа к \\\\" + hosts[i] + L"\\admin$"; break;
-            case 3: why = L"не удалось скопировать папку aida64"; break;
+            case 3: why = L"папка AIDA64 не найдена, не задана (!!! для x86 в report.cmd) или не скопирована"; break;
             case 4: why = L"не найден PsE.exe"; break;
             case 5: why = L"репорт не появился на ПК"; break;
             default: why = L"ошибка, код " + to_wstring(rr.code);
