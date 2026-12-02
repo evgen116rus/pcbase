@@ -34,16 +34,16 @@ typedef wstring S;
 enum { F_DEPT, F_FIO, F_POS, F_LOC, F_PHONE, F_INV, F_SERIAL,          // вводятся вручную
        F_NAME, F_CPU, F_SOCKET, F_MB, F_RAMTYPE, F_RAMSIZE, F_RAMFREQ, F_RAMSLOTS,
        F_DISKCNT, F_DISKIF, F_DISKMODEL, F_DISKSIZE, F_GPU, F_VRAM,
-       F_MONMODEL, F_MONDIAG, F_MONSN, F_OS,                           // из репорта
+       F_MONMODEL, F_MONDIAG, F_MONSN, F_OS, F_OSBUILD,                           // из репорта
        F_IP, F_PING, F_DATE, F_FILE, NF };
 static const wchar_t* LBL[NF] = {L"Подразделение, код", L"Ф.И.О.", L"Должность", L"Местоположение",
     L"Телефон", L"Инв. №", L"Серийный №", L"Имя ПК", L"Процессор", L"Сокет", L"Материнская плата",
     L"ОЗУ: тип", L"ОЗУ: объём", L"ОЗУ: частота", L"ОЗУ: занято слотов", L"Диски: кол-во", L"Диски: подключение",
     L"Диски: модель", L"Диски: объём", L"Видеокарта: модель", L"Видеокарта: память",
-    L"Монитор: модель", L"Монитор: диагональ", L"Монитор: сер. №", L"ОС",
+    L"Монитор: модель", L"Монитор: диагональ", L"Монитор: сер. №", L"ОС", L"Версия и сборка ОС",
     L"IP-адрес", L"Последний ping", L"Дата репорта", L"Файл репорта"};
 static const int COLW[NF] = {170, 150, 120, 140, 110, 90, 100, 110, 200, 80, 220, 70, 80, 90, 90, 80, 150,
-    300, 150, 200, 100, 150, 90, 120, 220, 110, 150, 120, 220};
+    300, 150, 200, 100, 150, 90, 120, 220, 190, 110, 150, 120, 220};
 typedef vector<S> Pc;
 
 struct Config {
@@ -126,7 +126,7 @@ void saveCfg() {
 // ---------- база данных SQLite ----------
 static const char* COLN[NF] = {"dept", "fio", "pos", "loc", "phone", "inv", "serial", "name", "cpu", "socket",
     "mb", "ramtype", "ramsize", "ramfreq", "ramslots", "diskcnt", "diskif", "diskmodel", "disksize", "gpu",
-    "vram", "monmodel", "mondiag", "monsn", "os", "ip", "ping", "date", "file"};
+    "vram", "monmodel", "mondiag", "monsn", "os", "osbuild", "ip", "ping", "date", "file"};
 
 bool dbExec(const char* sql) {
     char* err = nullptr;
@@ -147,7 +147,16 @@ bool openDb() {
         if (i == F_NAME) sql += " PRIMARY KEY COLLATE NOCASE";
         sql += (i + 1 < NF) ? ", " : ")";
     }
-    return dbExec(sql.c_str());
+    if (!dbExec(sql.c_str())) return false;
+    set<string> have;                                       // столбцы, которых нет в старой базе, добавляются
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(gdb, "PRAGMA table_info(pc)", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) { const unsigned char* n = sqlite3_column_text(st, 1); if (n) have.insert((const char*)n); }
+        sqlite3_finalize(st);
+    }
+    for (int i = 0; i < NF; i++)
+        if (!have.count(COLN[i])) dbExec((string("ALTER TABLE pc ADD COLUMN ") + COLN[i] + " TEXT NOT NULL DEFAULT ''").c_str());
+    return true;
 }
 void loadDb() {
     db.clear();
@@ -208,12 +217,17 @@ void loadTsv(const fs::path& path, vector<Pc>& out) {
             if (b == S::npos) break;
             a = b + 1;
         }
-        if (ver == 3) { p.resize(NF); out.push_back(p); continue; }
-        if (ver == 2) {
-            p.resize(NF - 1);
+        auto addOsBuild = [&](const Pc& q) {               // v3 -> текущий формат: новый столбец после «ОС»
             Pc n(NF);
-            for (int k = 0; k < NF - 1; k++) n[k <= F_RAMFREQ ? k : k + 1] = p[k];
-            out.push_back(n);
+            for (int k = 0; k < NF - 1; k++) n[k <= F_OS ? k : k + 1] = q[k];
+            return n;
+        };
+        if (ver == 3) { p.resize(NF - 1); out.push_back(addOsBuild(p)); continue; }
+        if (ver == 2) {
+            p.resize(NF - 2);
+            Pc q(NF - 1);
+            for (int k = 0; k < NF - 2; k++) q[k <= F_RAMFREQ ? k : k + 1] = p[k];
+            out.push_back(addOsBuild(q));
             continue;
         }
         p.resize(14);
@@ -400,6 +414,44 @@ S socketFromCpu(const S& cpuIn) {
     }
     return L"";
 }
+// "Microsoft Windows 11 Enterprise 10.0.26200.8655 (Win11 25H2 2025 Update)" -> "Windows 11 25H2 26200.8655"
+S osVersionBuild(const S& full, const S& productHint = L"") {
+    size_t n = full.size();
+    S build, before;
+    for (size_t i = 0; i < n && build.empty(); i++) {            // номер сборки: четыре числа через точку, берём два последних
+        if (!iswdigit(full[i]) || (i > 0 && (iswdigit(full[i - 1]) || full[i - 1] == L'.'))) continue;
+        size_t p = i;
+        vector<S> g;
+        while (g.size() < 4) {
+            size_t st = p;
+            while (p < n && iswdigit(full[p])) p++;
+            if (p == st) break;
+            g.push_back(full.substr(st, p - st));
+            if (g.size() < 4) { if (p < n && full[p] == L'.') p++; else break; }
+        }
+        if (g.size() == 4) { build = g[2] + L"." + g[3]; before = trim(full.substr(0, i)); }
+    }
+    if (build.empty()) return L"";
+    S ver;                                                         // версия вида 25H2, 22H2, 21H1
+    for (size_t i = 0; i + 3 < n && ver.empty(); i++)
+        if (iswdigit(full[i]) && iswdigit(full[i + 1]) && towlower(full[i + 2]) == L'h' && iswdigit(full[i + 3]) &&
+            (i == 0 || !iswalnum(full[i - 1])) && (i + 4 == n || !iswalnum(full[i + 4])))
+            ver = full.substr(i, 4);
+    for (auto& c : ver) c = towupper(c);
+    S name = before.empty() ? trim(productHint) : before;          // «Windows 11» без «Microsoft» и редакции (Enterprise, Pro...)
+    if (lower(name).rfind(L"microsoft ", 0) == 0) name = trim(name.substr(10));
+    S product;
+    auto toks = splitBy(name, L' ');
+    if (!toks.empty() && lower(toks[0]) == L"windows") {
+        product = toks[0];
+        for (size_t k = 1; k < toks.size(); k++) {
+            S l = lower(toks[k]);
+            bool num = !l.empty() && all_of(l.begin(), l.end(), [](wchar_t c) { return iswdigit(c) || c == L'.'; });
+            if (num || l == L"server" || l == L"r2" || l == L"vista" || l == L"xp") product += L" " + toks[k]; else break;
+        }
+    } else product = name;
+    return trim(product + (ver.empty() ? L"" : L" " + ver) + L" " + build);
+}
 struct Mon { S model, name, diag, sn; };
 
 Pc parseReport(const fs::path& path) {
@@ -412,7 +464,7 @@ Pc parseReport(const fs::path& path) {
     vector<S> gpuM, gpuV, aspiNvme;
     vector<Mon> mons;
     map<S, S> ataType;                       // нормализованная модель -> интерфейс из раздела ATA
-    S sock1, sock2, sock3, ataModel;
+    S sock1, sock2, sock3, ataModel, osFull, osAlt;
     bool ataGot = false;
     while (getline(ss, line)) {
         S t = trim(line);
@@ -444,6 +496,11 @@ Pc parseReport(const fs::path& path) {
         S key = lower(trim(l2.substr(0, g))), val = clean(l2.substr(g));
         if (val.empty()) continue;
         auto K = [&](const wchar_t* k) { return key == lower(k); };
+
+        // версия и сборка ОС: строка «Операционная система ... 10.0.26200.8655 (Win11 25H2 ...)» в любом разделе
+        if (K(L"Операционная система") && osFull.empty() && !osVersionBuild(val).empty()) osFull = val;
+        if (sect.rfind(L"Операционная система", 0) == 0 && osAlt.empty() && (K(L"Версия ОС") || K(L"Версия Windows") || K(L"Версия")) &&
+            !osVersionBuild(val, L"x").empty()) osAlt = val;
 
         if (sect.rfind(L"Суммарная информация", 0) == 0) {
             if (K(L"Имя компьютера") && r[F_NAME].empty()) r[F_NAME] = val;
@@ -499,6 +556,7 @@ Pc parseReport(const fs::path& path) {
     vector<S> mm, md, ms, dm, ds, di;
     for (auto& m : mons) { mm.push_back(m.model.empty() ? m.name : m.model); md.push_back(m.diag); ms.push_back(m.sn); }
     for (auto& d : disks) { dm.push_back(d.model); ds.push_back(d.size); di.push_back(resolveIface(d.iface, d.model, ataType, aspiNvme)); }
+    r[F_OSBUILD] = osVersionBuild(!osFull.empty() ? osFull : osAlt, r[F_OS]);
     r[F_SOCKET] = !sock1.empty() ? sock1 : !sock2.empty() ? sock2 : !sock3.empty() ? sock3 : socketFromCpu(r[F_CPU]);
     if (ramSlots > 0) r[F_RAMSLOTS] = to_wstring(ramSlots);
     r[F_GPU] = joinList(gpuM);
