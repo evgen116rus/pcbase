@@ -11,23 +11,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install MinGW and SQLite
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-sqlite3 mingw-w64-x86_64-winpthreads
+      # SQLite (amalgamation). Если sqlite3.c и sqlite3.h уже лежат в репозитории - используются они.
+      - name: Get SQLite
+        shell: bash
+        run: |
+          if [ ! -f sqlite3.c ] || [ ! -f sqlite3.h ]; then
+            ok=0
+            curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460000.zip \
+              && powershell -NoProfile -Command "Expand-Archive -Force sqlite.zip -DestinationPath sqlite_tmp" \
+              && cp sqlite_tmp/*/sqlite3.c sqlite_tmp/*/sqlite3.h . && ok=1
+            if [ "$ok" != "1" ]; then
+              echo "sqlite.org недоступен, берём запасную копию"
+              curl -fsSL -o sqlite3.c https://raw.githubusercontent.com/azadkuh/sqlite-amalgamation/master/sqlite3.c
+              curl -fsSL -o sqlite3.h https://raw.githubusercontent.com/azadkuh/sqlite-amalgamation/master/sqlite3.h
+            fi
+          fi
+          ls -la sqlite3.c sqlite3.h
 
       - name: Build pcbase.exe
-        shell: msys2 {0}
+        shell: bash
         run: |
           windres pcbase.rc -O coff -o pcbase_res.o
-          g++ -std=c++17 -O2 -static -mwindows pcbase.cpp pcbase_res.o -o pcbase.exe \
-            -lcomctl32 -lcomdlg32 -lshell32 -lole32 -liphlpapi -lws2_32 -lsqlite3
+          gcc -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -c sqlite3.c -o sqlite3.o
+          g++ -std=c++17 -O2 -static -mwindows -I. pcbase.cpp pcbase_res.o sqlite3.o -o pcbase.exe \
+            -lcomctl32 -lcomdlg32 -lshell32 -lole32 -liphlpapi -lws2_32
 
-      - name: Upload pcbase.exe
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: pcbase
           path: pcbase.exe
-          if-no-files-found: error
