@@ -452,6 +452,17 @@ S osVersionBuild(const S& full, const S& productHint = L"") {
     } else product = name;
     return trim(product + (ver.empty() ? L"" : L" " + ver) + L" " + build);
 }
+bool isCore10th(const S& cpu) {                     // Intel Core i3/i5/i7/i9-10xxx (10-е поколение)
+    S c = lower(cpu);
+    for (auto k : {L"i3-", L"i5-", L"i7-", L"i9-"}) {
+        size_t p = c.find(k);
+        if (p == S::npos) continue;
+        size_t i = p + 3, d = i;
+        while (i < c.size() && iswdigit(c[i])) i++;
+        return i - d == 5 && c[d] == L'1' && c[d + 1] == L'0';
+    }
+    return false;
+}
 struct Mon { S model, name, diag, sn; };
 
 Pc parseReport(const fs::path& path) {
@@ -464,7 +475,7 @@ Pc parseReport(const fs::path& path) {
     vector<S> gpuM, gpuV, aspiNvme;
     vector<Mon> mons;
     map<S, S> ataType;                       // нормализованная модель -> интерфейс из раздела ATA
-    S sock1, sock2, sock3, ataModel, osFull, osAlt;
+    S sock1, sock2, sock3, sockAny, ataModel, osFull, osAlt;
     bool ataGot = false;
     while (getline(ss, line)) {
         S t = trim(line);
@@ -496,6 +507,8 @@ Pc parseReport(const fs::path& path) {
         S key = lower(trim(l2.substr(0, g))), val = clean(l2.substr(g));
         if (val.empty()) continue;
         auto K = [&](const wchar_t* k) { return key == lower(k); };
+
+        if (K(L"Тип разъёма") && sockAny.empty() && validSock(val)) sockAny = val;       // строка «Тип разъёма» в любом разделе
 
         // версия и сборка ОС: строка «Операционная система ... 10.0.26200.8655 (Win11 25H2 ...)» в любом разделе
         if (K(L"Операционная система") && osFull.empty() && !osVersionBuild(val).empty()) osFull = val;
@@ -557,7 +570,10 @@ Pc parseReport(const fs::path& path) {
     for (auto& m : mons) { mm.push_back(m.model.empty() ? m.name : m.model); md.push_back(m.diag); ms.push_back(m.sn); }
     for (auto& d : disks) { dm.push_back(d.model); ds.push_back(d.size); di.push_back(resolveIface(d.iface, d.model, ataType, aspiNvme)); }
     r[F_OSBUILD] = osVersionBuild(!osFull.empty() ? osFull : osAlt, r[F_OS]);
-    r[F_SOCKET] = !sock1.empty() ? sock1 : !sock2.empty() ? sock2 : !sock3.empty() ? sock3 : socketFromCpu(r[F_CPU]);
+    if (isCore10th(r[F_CPU]))      // Core i*-10*: сокет берём из строки «Тип разъёма»
+        r[F_SOCKET] = !sock2.empty() ? sock2 : !sockAny.empty() ? sockAny : !sock1.empty() ? sock1 : !sock3.empty() ? sock3 : socketFromCpu(r[F_CPU]);
+    else
+        r[F_SOCKET] = !sock1.empty() ? sock1 : !sock2.empty() ? sock2 : !sock3.empty() ? sock3 : socketFromCpu(r[F_CPU]);
     if (ramSlots > 0) r[F_RAMSLOTS] = to_wstring(ramSlots);
     r[F_GPU] = joinList(gpuM);
     r[F_VRAM] = joinList(gpuV);
@@ -1091,9 +1107,10 @@ void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
             case 0: break;
             case 1: why = L"нет ответа на ping"; break;
             case 2: why = L"нет доступа к \\\\" + hosts[i] + L"\\admin$"; break;
-            case 3: why = L"папка AIDA64 не найдена, не задана (!!! для x86 в report.cmd) или не скопирована"; break;
+            case 3: why = L"папка AIDA64 не найдена или не задана (путь для x86 в report.cmd)"; break;
             case 4: why = L"не найден PsE.exe"; break;
             case 5: why = L"репорт не появился на ПК"; break;
+            case 6: why = L"не удалось скопировать AIDA64: файлы заняты драйвером от прошлого запуска, перезагрузите ПК"; break;
             default: why = L"ошибка, код " + to_wstring(rr.code);
         }
         if (why.empty() && all.find("PING ERROR") != string::npos) why = L"нет ответа на ping";      // старый report.cmd
