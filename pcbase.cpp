@@ -1758,4 +1758,3 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     sqlite3_close(gdb);
     return 0;
 }
-```[cite: 1]
