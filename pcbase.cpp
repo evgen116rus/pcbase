@@ -653,7 +653,8 @@ enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID
        ID_EDIT0 = 200 };   // ID_EDIT0 + номер поля ввода
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
            WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5, WM_STATUS = WM_APP + 6;
-const int ID_LOGSTOP = 301, ID_LOGCLOSE = 302, ID_LOGCLEAR = 303, ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402;
+const int ID_LOGSTOP = 301, ID_LOGCLOSE = 302, ID_LOGCLEAR = 303, ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
+          ID_COPY_ROW = 403, ID_COPY_CELL = 404, ID_OPEN_REPORT = 405;
 
 // поля, вводимые руками (7 штук) + имя ПК: порядок = порядок в окне
 static const int EDF[8] = {F_DEPT, F_FIO, F_POS, F_LOC, F_PHONE, F_INV, F_SERIAL, F_NAME};
@@ -667,6 +668,7 @@ HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
 int sortCol = 0;
 vector<int> view;   // строка списка -> индекс в db
+int lastCol = 0;    // столбец ячейки, на которую нажимали последний раз
 
 struct PingResult { vector<S> names; vector<char> ok; };
 struct ReportResult { vector<S> failed; int okCount; };
@@ -795,7 +797,7 @@ void layout(int w, int h) {
     MoveWindow(lblSearch, m, 114, 48, 20, TRUE);
     MoveWindow(hSearch, 60, 110, 300, 24, TRUE);
     MoveWindow(chkConsole, 375, 112, 175, 22, TRUE);
-    MoveWindow(lblHint, 560, 114, w - 570, 20, TRUE);
+    MoveWindow(lblHint, 560, 106, w - 570, 32, TRUE);
     int panelH = 172, listY = 142, statusH = 22;
     int listH = h - listY - panelH - statusH - 14;
     if (listH < 80) listH = 80;
@@ -1209,6 +1211,109 @@ void doAdd() {
     setStatus(L"Добавлен: " + n + L". Снимается репорт...");
     startReport({n});                       // репорт запускается сразу после добавления
 }
+// ---- контекстное меню списка и равноценные действия (Ctrl+C - ячейка, Ctrl+Shift+C - строка, Ctrl+P, Ctrl+Enter, двойной щелчок) ----
+bool setClipboard(const S& t) {
+    if (!OpenClipboard(hMain)) return false;
+    EmptyClipboard();
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (t.size() + 1) * sizeof(wchar_t));
+    if (!g) { CloseClipboard(); return false; }
+    wchar_t* p = (wchar_t*)GlobalLock(g);
+    memcpy(p, t.c_str(), (t.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(g);
+    SetClipboardData(CF_UNICODETEXT, g);
+    CloseClipboard();
+    return true;
+}
+vector<int> selectedDb() {                          // индексы выбранных записей в db
+    vector<int> v;
+    for (int r : selectedRows())
+        if (r >= 0 && r < (int)view.size() && view[r] >= 0 && view[r] < (int)db.size()) v.push_back(view[r]);
+    return v;
+}
+bool hitCell(POINT screenPt, int& row, int& col) {   // какая ячейка списка под точкой
+    LVHITTESTINFO ht{};
+    ht.pt = screenPt;
+    ScreenToClient(hList, &ht.pt);
+    ListView_SubItemHitTest(hList, &ht);
+    row = ht.iItem;
+    col = ht.iSubItem;
+    return row >= 0;
+}
+void doCopyRow() {                                   // вся строка: значения всех столбцов через табуляцию (вставляется в Excel)
+    S t;
+    auto sel = selectedDb();
+    for (int i : sel) {
+        for (int f = 0; f < NF; f++) t += (f ? L"\t" : L"") + clean(db[i][f]);
+        t += L"\r\n";
+    }
+    if (sel.empty()) return;
+    if (setClipboard(t)) setStatus(L"Скопировано строк: " + to_wstring(sel.size()));
+}
+void doCopyCell() {                                  // содержимое ячейки выбранного столбца (по одной строке на запись)
+    int col = (lastCol >= 0 && lastCol < NF) ? lastCol : 0;
+    S t;
+    auto sel = selectedDb();
+    for (size_t k = 0; k < sel.size(); k++) t += (k ? L"\r\n" : L"") + db[sel[k]][col];
+    if (sel.empty()) return;
+    if (setClipboard(t)) setStatus(L"Скопировано: «" + S(LBL[col]) + L"»");
+}
+void doOpenReport() {                                // открыть файл репорта в программе по умолчанию
+    syncCfg();
+    vector<fs::path> files;
+    int missing = 0;
+    for (int i : selectedDb()) {
+        const S& f = db[i][F_FILE];
+        if (f.empty()) continue;
+        fs::path p = fs::path(cfg.reports) / f;
+        error_code ec;
+        if (fs::exists(p, ec)) files.push_back(fs::absolute(p)); else missing++;
+    }
+    if (files.empty()) {
+        info(missing ? L"Файл репорта не найден в папке репортов:\n" + cfg.reports
+                     : L"У выбранных компьютеров ещё нет репорта. Сначала снимите репорт.");
+        return;
+    }
+    if (files.size() > 5) {
+        S q = L"Открыть файлов репортов: " + to_wstring(files.size()) + L"?";
+        if (MessageBoxW(hMain, q.c_str(), L"pcbase", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+    }
+    for (auto& p : files) ShellExecuteW(hMain, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    setStatus(L"Открыто репортов: " + to_wstring(files.size()));
+}
+void showContextMenu(LPARAM lp) {
+    POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
+    int row = -1, col = -1;
+    if (pt.x == -1 && pt.y == -1) {                  // вызвано клавишей «меню» / Shift+F10
+        int r = ListView_GetNextItem(hList, -1, LVNI_SELECTED);
+        RECT rc{};
+        if (r >= 0 && ListView_GetItemRect(hList, r, &rc, LVIR_BOUNDS)) { pt.x = rc.left + 20; pt.y = rc.bottom; ClientToScreen(hList, &pt); }
+        else GetCursorPos(&pt);
+    } else if (hitCell(pt, row, col)) {
+        if (col >= 0 && col < NF) lastCol = col;
+        if (!(ListView_GetItemState(hList, row, LVIS_SELECTED) & LVIS_SELECTED)) {   // щелчок вне выделения - выбираем эту строку
+            inRefresh = true;
+            ListView_SetItemState(hList, -1, 0, LVIS_SELECTED);
+            ListView_SetItemState(hList, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            inRefresh = false;
+            onSelect();
+        }
+    }
+    auto sel = selectedDb();
+    bool hasFile = false;
+    for (int i : sel) if (!db[i][F_FILE].empty()) hasFile = true;
+    int c = (lastCol >= 0 && lastCol < NF) ? lastCol : 0;
+    HMENU mn = CreatePopupMenu();
+    UINT dis = sel.empty() ? MF_GRAYED : 0;
+    S cellText = L"Скопировать содержимое ячейки «" + S(LBL[c]) + L"»\tCtrl+C";
+    AppendMenuW(mn, MF_STRING | dis, ID_COPY_ROW, L"Скопировать всю строку\tCtrl+Shift+C");
+    AppendMenuW(mn, MF_STRING | dis, ID_COPY_CELL, cellText.c_str());
+    AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(mn, MF_STRING | ((sel.empty() || busy) ? MF_GRAYED : 0), ID_PING_SEL, L"Пинг\tCtrl+P");
+    AppendMenuW(mn, MF_STRING | (hasFile ? 0 : MF_GRAYED), ID_OPEN_REPORT, L"Открыть файл репорта\tCtrl+Enter");
+    UINT cmd = (UINT)TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hMain, nullptr);
+    DestroyMenu(mn);
+    if (cmd) SendMessageW(hMain, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+}
 void doImportFile() {
     wchar_t fn[MAX_PATH] = L"";
     OPENFILENAMEW o{};
@@ -1295,7 +1400,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         chkConsole = mk(L"BUTTON", L"Репорт в окне консоли", BS_AUTOCHECKBOX | WS_TABSTOP, ID_CONSOLE);
         lblSearch = mkLbl(L"Поиск:");
         hSearch = mkEdit(ID_SEARCH);
-        lblHint = mk(L"STATIC", L"Del удалить · Ins/Ctrl+N добавить · Ctrl+F поиск · Ctrl+S сохранить · Ctrl+R репорт · Ctrl+P ping · F5 импорт", SS_RIGHT, ID_HINT);
+        lblHint = mk(L"STATIC", L"Del удалить · Ins/Ctrl+N добавить · Ctrl+F поиск · Ctrl+S сохранить · Ctrl+R репорт · Ctrl+P ping · F5 импорт · Ctrl+C копировать ячейку · Ctrl+Shift+C строку · Ctrl+Enter или двойной щелчок - открыть репорт · правая кнопка - меню", SS_RIGHT, ID_HINT);
         for (int i = 0; i < 8; i++) { lblEd[i] = mkLbl(EDL[i]); hEd[i] = mkEdit(ID_EDIT0 + i); }
         SendMessageW(hEd[7], EM_SETREADONLY, TRUE, 0);   // имя меняется только через «Добавить ПК...»
         btnSave = mkBtn(L"Сохранить", ID_SAVE);
@@ -1334,7 +1439,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_SEARCH) { if (code == EN_CHANGE && !inRefresh) refreshList(); return 0; }
         if (code != BN_CLICKED && code != 1) break;            // 0 = кнопка, 1 = горячая клавиша
         if (busy && id != ID_BROWSE_REP && id != ID_BROWSE_SCR && id != ID_SAVE && id != IDOK && id != IDCANCEL &&
-            id != ID_FOCUS_SEARCH && id != ID_SELALL) return 0;
+            id != ID_FOCUS_SEARCH && id != ID_SELALL && id != ID_COPY_ROW && id != ID_COPY_CELL && id != ID_OPEN_REPORT) return 0;
         switch (id) {
         case ID_BROWSE_REP: { S s = browseFolder(); if (!s.empty()) SetWindowTextW(hReports, s.c_str()); break; }
         case ID_BROWSE_SCR: {
@@ -1354,6 +1459,13 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_PING_ALL: doPing(true); break;
         case ID_EXPORT: doExport(); break;
         case ID_IMPORT_FILE: doImportFile(); break;
+        case ID_COPY_CELL: {                           // Ctrl+C: в списке - ячейка, в полях ввода - обычное копирование текста
+            HWND f = GetFocus();
+            if (f && f != hList) SendMessageW(f, WM_COPY, 0, 0); else doCopyCell();
+            break;
+        }
+        case ID_COPY_ROW: doCopyRow(); break;                    // Ctrl+Shift+C: вся строка
+        case ID_OPEN_REPORT: doOpenReport(); break;
         case ID_FOCUS_SEARCH: SetFocus(hSearch); SendMessageW(hSearch, EM_SETSEL, 0, -1); break;
         case ID_SELALL: {
             HWND f = GetFocus();
@@ -1378,12 +1490,21 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_CONTEXTMENU:
+        if ((HWND)wp == hList) { showContextMenu(lp); return 0; }
+        break;
     case WM_NOTIFY: {
         auto* nm = (NMHDR*)lp;
         if (nm->idFrom != ID_LIST) break;
         if (nm->code == LVN_ITEMCHANGED) {
             auto* lv = (NMLISTVIEW*)lp;
             if (!inRefresh && (lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_SELECTED)) onSelect();
+        } else if (nm->code == NM_CLICK || nm->code == NM_RCLICK || nm->code == NM_DBLCLK) {
+            POINT pt;
+            GetCursorPos(&pt);
+            int r = -1, c = -1;
+            if (hitCell(pt, r, c) && c >= 0 && c < NF) lastCol = c;                 // запоминаем ячейку для «Скопировать ячейку»
+            if (nm->code == NM_DBLCLK && r >= 0) PostMessageW(hw, WM_COMMAND, MAKEWPARAM(ID_OPEN_REPORT, 0), 0);   // двойной щелчок - открыть репорт
         } else if (nm->code == LVN_KEYDOWN) {
             WORD vk = ((NMLVKEYDOWN*)lp)->wVKey;
             if (vk == VK_DELETE) PostMessageW(hw, WM_COMMAND, MAKEWPARAM(ID_DEL, 0), 0);
@@ -1538,7 +1659,9 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
         {FVIRTKEY | FCONTROL, 'P', ID_PING_SEL},     {FVIRTKEY | FCONTROL, 'O', ID_IMPORT_FILE},
         {FVIRTKEY | FCONTROL, 'E', ID_EXPORT},       {FVIRTKEY | FCONTROL, 'A', ID_SELALL},
         {FVIRTKEY | FCONTROL | FSHIFT, 'R', ID_RUN_ALL}, {FVIRTKEY | FCONTROL | FSHIFT, 'P', ID_PING_ALL},
-        {FVIRTKEY, VK_F5, ID_IMPORT}};
+        {FVIRTKEY, VK_F5, ID_IMPORT},
+        {FVIRTKEY | FCONTROL, 'C', ID_COPY_CELL},    {FVIRTKEY | FCONTROL | FSHIFT, 'C', ID_COPY_ROW},
+        {FVIRTKEY | FCONTROL, VK_RETURN, ID_OPEN_REPORT}};
     HACCEL hAcc = CreateAcceleratorTableW(acc, (int)(sizeof acc / sizeof acc[0]));
     MSG m;
     while (GetMessageW(&m, 0, 0, 0) > 0) {
