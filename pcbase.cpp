@@ -631,8 +631,9 @@ static vector<S> getSocketSourceUrls() {
     }
     if (!urls.empty()) return urls;
 
+    urls.push_back(L"https://en.wikipedia.org/wiki/List_of_Intel_Core_processors");
+    urls.push_back(L"https://en.wikipedia.org/wiki/List_of_AMD_Ryzen_processors");
     urls.push_back(L"https://www.techpowerup.com/cpu-specs/");
-    urls.push_back(L"https://en.wikipedia.org/wiki/List_of_CPU_sockets");
     return urls;
 }
 
@@ -689,7 +690,7 @@ static void parseSocketRecordsFromText(const S& raw, vector<tuple<S, S, S, int>>
     while (getline(ss, line)) {
         if (!line.empty() && line.back() == L'\r') line.pop_back();
         line = trim(line);
-        if (line.empty() || line[0] == L'#') continue;
+        if (line.empty() || line[0] == L'#' || lower(line).rfind(L"err:", 0) == 0) continue;
 
         wchar_t delim = L'\0';
         for (wchar_t d : {L'\t', L'|', L';', L','}) {
@@ -736,38 +737,50 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
     vector<S> urls = getSocketSourceUrls();
     res.totalUrls = (int)urls.size();
     vector<tuple<S, S, S, int>> collected;
+    S lastErr;
 
     for (size_t i = 0; i < urls.size(); i++) {
         PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Обновление сокетов: загрузка " + to_wstring(i + 1) + L" / " + to_wstring(urls.size()) + L"..."));
         PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)urls.size());
 
         S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-               L"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; "
+               L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } "
                L"$u='" + escapePsSingleQuote(urls[i]) + L"'; "
                L"try { "
-               L"  $resp = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 25 -Headers @{'User-Agent'='Mozilla/5.0'}; "
-               L"  $html = [string]$resp.Content; "
-               L"  $rows = [regex]::Matches($html, '(?is)<tr[^>]*>(.*?)</tr>'); "
-               L"  foreach ($r in $rows) { "
-               L"    $cells = [regex]::Matches($r.Groups[1].Value, '(?is)<t[dh][^>]*>(.*?)</t[dh]>'); "
-               L"    if ($cells.Count -ge 2) { "
-               L"      $vals = foreach ($c in $cells) { "
-               L"        $txt = [regex]::Replace($c.Groups[1].Value, '(?is)<[^>]+>', ' '); "
-               L"        $txt = [System.Net.WebUtility]::HtmlDecode($txt) -replace '\\s+', ' '; "
-               L"        $txt.Trim() "
-               L"      }; "
-               L"      ($vals -join \"`t\") "
+               L"  $hdr=@{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'; 'Accept'='text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7' }; "
+               L"  $resp = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 25 -Headers $hdr; "
+               L"  $body = [string]$resp.Content; "
+               L"  if ($body -match '<tr\\b') { "
+               L"    $rows = [regex]::Matches($body, '(?is)<tr[^>]*>(.*?)</tr>'); "
+               L"    foreach ($r in $rows) { "
+               L"      $cells = [regex]::Matches($r.Groups[1].Value, '(?is)<t[dh][^>]*>(.*?)</t[dh]>'); "
+               L"      if ($cells.Count -ge 2) { "
+               L"        $vals = foreach ($c in $cells) { "
+               L"          $txt = [regex]::Replace($c.Groups[1].Value, '(?is)<[^>]+>', ' '); "
+               L"          $txt = [System.Net.WebUtility]::HtmlDecode($txt) -replace '\\s+', ' '; "
+               L"          $txt.Trim() "
+               L"        }; "
+               L"        ($vals -join \"`t\") "
+               L"      } "
                L"    } "
+               L"  } else { "
+               L"    $body "
                L"  } "
                L"} catch { "
                L"  Write-Output ('ERR:' + $_.Exception.Message); exit 1 "
                L"}";
         S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
         S out;
-        if (runHiddenCapture(cmd, 35000, CP_UTF8, out) && !out.empty()) {
+        bool ok = runHiddenCapture(cmd, 35000, CP_UTF8, out);
+        if (!out.empty()) {
+            size_t errPos = out.find(L"ERR:");
+            if (errPos != S::npos) {
+                size_t eol = out.find_first_of(L"\r\n", errPos);
+                lastErr = trim(out.substr(errPos + 4, eol == S::npos ? S::npos : eol - (errPos + 4)));
+            }
             size_t before = collected.size();
             parseSocketRecordsFromText(out, collected);
-            if (collected.size() > before || out.find(L"\t") != S::npos)
+            if (ok && (collected.size() > before || out.find(L"\t") != S::npos || out.find(L",") != S::npos || out.find(L";") != S::npos))
                 res.fetchedUrls++;
         }
     }
@@ -808,6 +821,7 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
                       L"), но новых пар процессор/сокет не распознано";
     } else {
         res.summary = L"Не удалось загрузить данные о сокетах из интернета (проверьте доступ в сеть или файл sockets_urls.txt)";
+        if (!lastErr.empty()) res.summary += L"\nПричина: " + lastErr;
     }
     return res;
 }
