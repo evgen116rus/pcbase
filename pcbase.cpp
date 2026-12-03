@@ -43,7 +43,7 @@ static const wchar_t* LBL[NF] = {L"Подразделение, код", L"Ф.И.
     L"Диски: модель", L"Диски: объём", L"Видеокарта: модель", L"Видеокарта: память",
     L"Монитор: модель", L"Монитор: диагональ", L"Монитор: сер. №", L"ОС", L"Версия и сборка ОС",
     L"IP-адрес", L"Последний ping", L"Дата репорта", L"Файл репорта"};
-static const int COLW[NF] = {170, 150, 120, 140, 110, 90, 100, 110, 145, 200, 80, 220, 70, 80, 90, 90, 80, 150,
+static const int COLW[NF] = {170, 150, 120, 140, 110, 90, 100, 110, 145, 200, 95, 220, 70, 80, 90, 90, 80, 150,
     300, 150, 200, 100, 150, 90, 120, 220, 190, 110, 150, 120, 220};
 typedef vector<S> Pc;
 
@@ -53,10 +53,21 @@ struct Config {
     bool winMax = false;
 } cfg;
 static const wchar_t* INI = L"pcbase.ini";
-static const wchar_t* DBFILE = L"pcbase.sqlite3";    // база SQLite лежит рядом с программой
-static const wchar_t* OLD_TSV = L"pcbase.tsv";       // старая текстовая база (переносится автоматически)
+static const wchar_t* DBFILE = L"pcbase.sqlite3";       // база ПК рядом с программой
+static const wchar_t* SOCKDBFILE = L"sockets.sqlite3";   // отдельная офлайн-база сокетов и процессоров (2000+)
+static const wchar_t* SOCKSEED = L"sockets_seed.csv";    // опциональный внешний файл пополнения справочника
+static const wchar_t* OLD_TSV = L"pcbase.tsv";          // старая текстовая база (переносится автоматически)
 sqlite3* gdb = nullptr;
+sqlite3* gsdb = nullptr;
 vector<Pc> db;
+
+struct CpuSocketEntry {
+    const wchar_t* model;
+    const wchar_t* socket;
+    int year;
+};
+map<S, S> gSocketMap;          // cpu_norm -> socket
+vector<pair<S, S>> gSocketList; // упорядоченный список (cpu_norm, socket) для поиска подстроки
 
 // ---------- утилиты ----------
 S lower(S s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
@@ -98,6 +109,51 @@ S nowStr() {
     wcsftime(b, 32, L"%Y-%m-%d %H:%M", tmv);
     return b;
 }
+S normKey(const S& s) {                        // нижний регистр без пробелов и знаков препинания
+    S r;
+    for (wchar_t c : lower(s))
+        if (!wcschr(L" \t.,;:-_/\\()[]\"'#\u2116", c)) r += c;
+    return r;
+}
+
+// Нормализация названия процессора для поиска в офлайн-базе сокетов
+S normCpuKey(const S& raw) {
+    S s = lower(raw);
+    // Убираем частоту вида "@ 3.30GHz" или ", 3400 MHz"
+    size_t at = s.find(L'@');
+    if (at != S::npos) s = s.substr(0, at);
+    size_t cm = s.find(L',');
+    if (cm != S::npos) s = s.substr(0, cm);
+    // Удаляем префиксы ядерности AIDA64
+    for (const wchar_t* pref : {L"dualcore ", L"quadcore ", L"hexacore ", L"octacore ", L"decacore ", L"dodecscore "}) {
+        S p(pref);
+        if (s.rfind(p, 0) == 0) s = s.substr(p.size());
+    }
+    // Убираем гибридные префиксы вида "6c+4c "
+    size_t i = 0;
+    while (i < s.size() && iswdigit(s[i])) i++;
+    if (i > 0 && i < s.size() && towlower(s[i]) == L'c') {
+        size_t j = i + 1;
+        if (j < s.size() && s[j] == L'+') {
+            j++;
+            while (j < s.size() && iswdigit(s[j])) j++;
+            if (j < s.size() && towlower(s[j]) == L'c') {
+                j++;
+                while (j < s.size() && iswspace(s[j])) j++;
+                s = s.substr(j);
+            }
+        }
+    }
+    // Заменяем (R) и (TM) на пробел, затем оставляем только буквы и цифры
+    S r;
+    for (size_t k = 0; k < s.size(); k++) {
+        if (s.compare(k, 3, L"(r)") == 0) { k += 2; continue; }
+        if (s.compare(k, 4, L"(tm)") == 0) { k += 3; continue; }
+        wchar_t c = s[k];
+        if (iswalnum(c)) r += c;
+    }
+    return r;
+}
 
 // ---------- настройки ----------
 void loadCfg() {
@@ -125,7 +181,369 @@ void saveCfg() {
     f << toUtf8(t);
 }
 
-// ---------- база данных SQLite ----------
+// ---------- офлайн-база сокетов и процессоров (2000 - 2026) ----------
+static const CpuSocketEntry kBuiltinCpuSockets[] = {
+    // 2000-2005: Socket 370, Socket 423, Socket 478, Socket A (462), Socket 754, Socket 939
+    {L"Pentium III 1000", L"Socket 370", 2000}, {L"Pentium III 1133", L"Socket 370", 2001},
+    {L"Celeron 800", L"Socket 370", 2001}, {L"Celeron 1200", L"Socket 370", 2001},
+    {L"Pentium 4 1400", L"Socket 423", 2000}, {L"Pentium 4 1500", L"Socket 423", 2000},
+    {L"Pentium 4 1800", L"Socket 478", 2001}, {L"Pentium 4 2400", L"Socket 478", 2002},
+    {L"Pentium 4 2800", L"Socket 478", 2003}, {L"Pentium 4 3000", L"Socket 478", 2003},
+    {L"Pentium 4 3200", L"Socket 478", 2003}, {L"Pentium 4 3400", L"Socket 478", 2004},
+    {L"Celeron 2000", L"Socket 478", 2002}, {L"Celeron D 325", L"Socket 478", 2004},
+    {L"Celeron D 330", L"Socket 478", 2004}, {L"Celeron D 335", L"Socket 478", 2004},
+    {L"Athlon XP 1800+", L"Socket A", 2001}, {L"Athlon XP 2200+", L"Socket A", 2002},
+    {L"Athlon XP 2600+", L"Socket A", 2002}, {L"Athlon XP 2800+", L"Socket A", 2002},
+    {L"Athlon XP 3000+", L"Socket A", 2003}, {L"Athlon XP 3200+", L"Socket A", 2003},
+    {L"Sempron 2400+", L"Socket A", 2004}, {L"Sempron 2800+", L"Socket A", 2004},
+    {L"Athlon 64 3000+", L"Socket 754", 2004}, {L"Athlon 64 3200+", L"Socket 754", 2003},
+    {L"Sempron 3100+", L"Socket 754", 2004}, {L"Sempron 3400+", L"Socket 754", 2006},
+    {L"Athlon 64 3500+", L"Socket 939", 2004}, {L"Athlon 64 3800+", L"Socket 939", 2004},
+    {L"Athlon 64 X2 3800+", L"Socket 939", 2005}, {L"Athlon 64 X2 4200+", L"Socket 939", 2005},
+    {L"Athlon 64 X2 4400+", L"Socket 939", 2005}, {L"Athlon 64 X2 4600+", L"Socket 939", 2005},
+    {L"Athlon 64 X2 4800+", L"Socket 939", 2005},
+
+    // 2004-2010: LGA775, AM2, AM2+, AM3, LGA1156, LGA1366
+    {L"Pentium 4 530", L"LGA775", 2004}, {L"Pentium 4 540", L"LGA775", 2004},
+    {L"Pentium 4 630", L"LGA775", 2005}, {L"Pentium D 820", L"LGA775", 2005},
+    {L"Pentium D 925", L"LGA775", 2006}, {L"Pentium D 945", L"LGA775", 2006},
+    {L"Celeron D 336", L"LGA775", 2005}, {L"Celeron D 347", L"LGA775", 2006},
+    {L"Celeron E3300", L"LGA775", 2009}, {L"Celeron E3400", L"LGA775", 2010},
+    {L"Pentium E2140", L"LGA775", 2007}, {L"Pentium E2160", L"LGA775", 2007},
+    {L"Pentium E2180", L"LGA775", 2007}, {L"Pentium E2200", L"LGA775", 2007},
+    {L"Pentium E2220", L"LGA775", 2008}, {L"Pentium E5200", L"LGA775", 2008},
+    {L"Pentium E5300", L"LGA775", 2008}, {L"Pentium E5400", L"LGA775", 2009},
+    {L"Pentium E5500", L"LGA775", 2010}, {L"Pentium E5700", L"LGA775", 2010},
+    {L"Pentium E5800", L"LGA775", 2010}, {L"Pentium E6300", L"LGA775", 2009},
+    {L"Pentium E6500", L"LGA775", 2009}, {L"Pentium E6600", L"LGA775", 2010},
+    {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
+    {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
+    {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
+    {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
+    {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
+    {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
+    {L"Core 2 Duo E7400", L"LGA775", 2008}, {L"Core 2 Duo E7500", L"LGA775", 2009},
+    {L"Core 2 Duo E7600", L"LGA775", 2009}, {L"Core 2 Duo E8200", L"LGA775", 2008},
+    {L"Core 2 Duo E8300", L"LGA775", 2008}, {L"Core 2 Duo E8400", L"LGA775", 2008},
+    {L"Core 2 Duo E8500", L"LGA775", 2008}, {L"Core 2 Duo E8600", L"LGA775", 2008},
+    {L"Core 2 Quad Q6600", L"LGA775", 2007}, {L"Core 2 Quad Q6700", L"LGA775", 2007},
+    {L"Core 2 Quad Q8200", L"LGA775", 2008}, {L"Core 2 Quad Q8300", L"LGA775", 2009},
+    {L"Core 2 Quad Q8400", L"LGA775", 2009}, {L"Core 2 Quad Q9300", L"LGA775", 2008},
+    {L"Core 2 Quad Q9400", L"LGA775", 2008}, {L"Core 2 Quad Q9550", L"LGA775", 2008},
+    {L"Core 2 Quad Q9650", L"LGA775", 2008},
+    {L"Athlon 64 X2 5000+", L"AM2", 2006}, {L"Athlon 64 X2 5200+", L"AM2", 2007},
+    {L"Athlon 64 X2 5600+", L"AM2", 2007}, {L"Athlon 64 X2 6000+", L"AM2", 2007},
+    {L"Athlon X2 7550", L"AM2+", 2008}, {L"Athlon X2 7750", L"AM2+", 2008},
+    {L"Phenom X4 9550", L"AM2+", 2008}, {L"Phenom X4 9850", L"AM2+", 2008},
+    {L"Phenom II X2 550", L"AM3", 2009}, {L"Phenom II X4 955", L"AM3", 2009},
+    {L"Phenom II X4 965", L"AM3", 2009}, {L"Phenom II X6 1055T", L"AM3", 2010},
+    {L"Phenom II X6 1090T", L"AM3", 2010}, {L"Athlon II X2 250", L"AM3", 2009},
+    {L"Athlon II X3 440", L"AM3", 2010}, {L"Athlon II X4 640", L"AM3", 2010},
+    {L"Core i3-530", L"LGA1156", 2010}, {L"Core i3-540", L"LGA1156", 2010},
+    {L"Core i5-650", L"LGA1156", 2010}, {L"Core i5-750", L"LGA1156", 2009},
+    {L"Core i5-760", L"LGA1156", 2010}, {L"Core i7-860", L"LGA1156", 2009},
+    {L"Core i7-870", L"LGA1156", 2009}, {L"Core i7-920", L"LGA1366", 2008},
+    {L"Core i7-950", L"LGA1366", 2009}, {L"Core i7-960", L"LGA1366", 2009},
+
+    // 2011-2013: LGA1155, LGA2011, FM1, FM2
+    {L"Celeron G440", L"LGA1155", 2011}, {L"Celeron G530", L"LGA1155", 2011},
+    {L"Celeron G540", L"LGA1155", 2011}, {L"Celeron G550", L"LGA1155", 2012},
+    {L"Celeron G1610", L"LGA1155", 2013}, {L"Celeron G1620", L"LGA1155", 2013},
+    {L"Pentium G620", L"LGA1155", 2011}, {L"Pentium G630", L"LGA1155", 2011},
+    {L"Pentium G640", L"LGA1155", 2012}, {L"Pentium G645", L"LGA1155", 2012},
+    {L"Pentium G840", L"LGA1155", 2011}, {L"Pentium G850", L"LGA1155", 2011},
+    {L"Pentium G860", L"LGA1155", 2011}, {L"Pentium G870", L"LGA1155", 2012},
+    {L"Pentium G2010", L"LGA1155", 2013}, {L"Pentium G2020", L"LGA1155", 2013},
+    {L"Pentium G2030", L"LGA1155", 2013}, {L"Pentium G2120", L"LGA1155", 2012},
+    {L"Pentium G2130", L"LGA1155", 2013}, {L"Pentium G2140", L"LGA1155", 2013},
+    {L"Core i3-2100", L"LGA1155", 2011}, {L"Core i3-2120", L"LGA1155", 2011},
+    {L"Core i3-2130", L"LGA1155", 2011}, {L"Core i3-3210", L"LGA1155", 2012},
+    {L"Core i3-3220", L"LGA1155", 2012}, {L"Core i3-3240", L"LGA1155", 2012},
+    {L"Core i3-3250", L"LGA1155", 2013},
+    {L"Core i5-2300", L"LGA1155", 2011}, {L"Core i5-2320", L"LGA1155", 2011},
+    {L"Core i5-2400", L"LGA1155", 2011}, {L"Core i5-2500", L"LGA1155", 2011},
+    {L"Core i5-2500K", L"LGA1155", 2011}, {L"Core i5-3330", L"LGA1155", 2012},
+    {L"Core i5-3340", L"LGA1155", 2013}, {L"Core i5-3450", L"LGA1155", 2012},
+    {L"Core i5-3470", L"LGA1155", 2012}, {L"Core i5-3550", L"LGA1155", 2012},
+    {L"Core i5-3570", L"LGA1155", 2012}, {L"Core i5-3570K", L"LGA1155", 2012},
+    {L"Core i7-2600", L"LGA1155", 2011}, {L"Core i7-2600K", L"LGA1155", 2011},
+    {L"Core i7-2700K", L"LGA1155", 2011}, {L"Core i7-3770", L"LGA1155", 2012},
+    {L"Core i7-3770K", L"LGA1155", 2012},
+    {L"FX-4100", L"AM3+", 2011}, {L"FX-4300", L"AM3+", 2012}, {L"FX-6100", L"AM3+", 2011},
+    {L"FX-6300", L"AM3+", 2012}, {L"FX-8150", L"AM3+", 2011}, {L"FX-8320", L"AM3+", 2012},
+    {L"FX-8350", L"AM3+", 2012}, {L"FX-8370", L"AM3+", 2014}, {L"FX-9590", L"AM3+", 2013},
+    {L"A4-3400", L"FM1", 2011}, {L"A6-3650", L"FM1", 2011}, {L"A8-3870K", L"FM1", 2011},
+    {L"A6-5400K", L"FM2", 2012}, {L"A8-5600K", L"FM2", 2012}, {L"A10-5800K", L"FM2", 2012},
+    {L"A8-6600K", L"FM2", 2013}, {L"A10-6800K", L"FM2", 2013}, {L"A8-7600", L"FM2+", 2014},
+    {L"A10-7850K", L"FM2+", 2014}, {L"A10-7870K", L"FM2+", 2015},
+
+    // 2013-2015: LGA1150
+    {L"Celeron G1820", L"LGA1150", 2014}, {L"Celeron G1840", L"LGA1150", 2014},
+    {L"Celeron G1850", L"LGA1150", 2014},
+    {L"Pentium G3220", L"LGA1150", 2013}, {L"Pentium G3240", L"LGA1150", 2014},
+    {L"Pentium G3250", L"LGA1150", 2014}, {L"Pentium G3258", L"LGA1150", 2014},
+    {L"Pentium G3260", L"LGA1150", 2015}, {L"Pentium G3420", L"LGA1150", 2013},
+    {L"Pentium G3430", L"LGA1150", 2014}, {L"Pentium G3450", L"LGA1150", 2014},
+    {L"Core i3-4130", L"LGA1150", 2013}, {L"Core i3-4150", L"LGA1150", 2014},
+    {L"Core i3-4160", L"LGA1150", 2014}, {L"Core i3-4170", L"LGA1150", 2015},
+    {L"Core i3-4330", L"LGA1150", 2013}, {L"Core i3-4360", L"LGA1150", 2014},
+    {L"Core i3-4370", L"LGA1150", 2014},
+    {L"Core i5-4430", L"LGA1150", 2013}, {L"Core i5-4440", L"LGA1150", 2013},
+    {L"Core i5-4460", L"LGA1150", 2014}, {L"Core i5-4570", L"LGA1150", 2013},
+    {L"Core i5-4590", L"LGA1150", 2014}, {L"Core i5-4670", L"LGA1150", 2013},
+    {L"Core i5-4670K", L"LGA1150", 2013}, {L"Core i5-4690", L"LGA1150", 2014},
+    {L"Core i5-4690K", L"LGA1150", 2014},
+    {L"Core i7-4770", L"LGA1150", 2013}, {L"Core i7-4770K", L"LGA1150", 2013},
+    {L"Core i7-4790", L"LGA1150", 2014}, {L"Core i7-4790K", L"LGA1150", 2014},
+
+    // 2015-2019: LGA1151
+    {L"Celeron G3900", L"LGA1151", 2016}, {L"Celeron G3930", L"LGA1151", 2017},
+    {L"Celeron G4900", L"LGA1151", 2018}, {L"Celeron G4930", L"LGA1151", 2019},
+    {L"Pentium G4400", L"LGA1151", 2015}, {L"Pentium G4560", L"LGA1151", 2017},
+    {L"Pentium G4600", L"LGA1151", 2017}, {L"Pentium G5400", L"LGA1151", 2018},
+    {L"Pentium G5420", L"LGA1151", 2019}, {L"Pentium G5600", L"LGA1151", 2018},
+    {L"Core i3-6100", L"LGA1151", 2015}, {L"Core i3-6300", L"LGA1151", 2015},
+    {L"Core i3-7100", L"LGA1151", 2017}, {L"Core i3-7300", L"LGA1151", 2017},
+    {L"Core i3-7350K", L"LGA1151", 2017}, {L"Core i3-8100", L"LGA1151", 2017},
+    {L"Core i3-8300", L"LGA1151", 2018}, {L"Core i3-8350K", L"LGA1151", 2017},
+    {L"Core i3-9100", L"LGA1151", 2019}, {L"Core i3-9100F", L"LGA1151", 2019},
+    {L"Core i3-9300", L"LGA1151", 2019}, {L"Core i3-9350KF", L"LGA1151", 2019},
+    {L"Core i5-6400", L"LGA1151", 2015}, {L"Core i5-6500", L"LGA1151", 2015},
+    {L"Core i5-6600", L"LGA1151", 2015}, {L"Core i5-6600K", L"LGA1151", 2015},
+    {L"Core i5-7400", L"LGA1151", 2017}, {L"Core i5-7500", L"LGA1151", 2017},
+    {L"Core i5-7600", L"LGA1151", 2017}, {L"Core i5-7600K", L"LGA1151", 2017},
+    {L"Core i5-8400", L"LGA1151", 2017}, {L"Core i5-8500", L"LGA1151", 2018},
+    {L"Core i5-8600", L"LGA1151", 2018}, {L"Core i5-8600K", L"LGA1151", 2017},
+    {L"Core i5-9400", L"LGA1151", 2019}, {L"Core i5-9400F", L"LGA1151", 2019},
+    {L"Core i5-9500", L"LGA1151", 2019}, {L"Core i5-9600", L"LGA1151", 2019},
+    {L"Core i5-9600K", L"LGA1151", 2018}, {L"Core i5-9600KF", L"LGA1151", 2019},
+    {L"Core i7-6700", L"LGA1151", 2015}, {L"Core i7-6700K", L"LGA1151", 2015},
+    {L"Core i7-7700", L"LGA1151", 2017}, {L"Core i7-7700K", L"LGA1151", 2017},
+    {L"Core i7-8700", L"LGA1151", 2017}, {L"Core i7-8700K", L"LGA1151", 2017},
+    {L"Core i7-9700", L"LGA1151", 2019}, {L"Core i7-9700F", L"LGA1151", 2019},
+    {L"Core i7-9700K", L"LGA1151", 2018}, {L"Core i7-9700KF", L"LGA1151", 2019},
+    {L"Core i9-9900K", L"LGA1151", 2018}, {L"Core i9-9900KF", L"LGA1151", 2019},
+
+    // 2017-2022: AM4
+    {L"Athlon 200GE", L"AM4", 2018}, {L"Athlon 3000G", L"AM4", 2019},
+    {L"Ryzen 3 1200", L"AM4", 2017}, {L"Ryzen 3 1300X", L"AM4", 2017},
+    {L"Ryzen 3 2200G", L"AM4", 2018}, {L"Ryzen 3 3100", L"AM4", 2020},
+    {L"Ryzen 3 3200G", L"AM4", 2019}, {L"Ryzen 3 4100", L"AM4", 2022},
+    {L"Ryzen 5 1400", L"AM4", 2017}, {L"Ryzen 5 1500X", L"AM4", 2017},
+    {L"Ryzen 5 1600", L"AM4", 2017}, {L"Ryzen 5 1600X", L"AM4", 2017},
+    {L"Ryzen 5 2400G", L"AM4", 2018}, {L"Ryzen 5 2600", L"AM4", 2018},
+    {L"Ryzen 5 2600X", L"AM4", 2018}, {L"Ryzen 5 3400G", L"AM4", 2019},
+    {L"Ryzen 5 3500", L"AM4", 2019}, {L"Ryzen 5 3500X", L"AM4", 2019},
+    {L"Ryzen 5 3600", L"AM4", 2019}, {L"Ryzen 5 3600X", L"AM4", 2019},
+    {L"Ryzen 5 4500", L"AM4", 2022}, {L"Ryzen 5 4600G", L"AM4", 2022},
+    {L"Ryzen 5 5500", L"AM4", 2022}, {L"Ryzen 5 5600", L"AM4", 2022},
+    {L"Ryzen 5 5600G", L"AM4", 2021}, {L"Ryzen 5 5600X", L"AM4", 2020},
+    {L"Ryzen 5 5600X3D", L"AM4", 2023}, {L"Ryzen 5 5700X3D", L"AM4", 2024},
+    {L"Ryzen 7 1700", L"AM4", 2017}, {L"Ryzen 7 1700X", L"AM4", 2017},
+    {L"Ryzen 7 1800X", L"AM4", 2017}, {L"Ryzen 7 2700", L"AM4", 2018},
+    {L"Ryzen 7 2700X", L"AM4", 2018}, {L"Ryzen 7 3700X", L"AM4", 2019},
+    {L"Ryzen 7 3800X", L"AM4", 2019}, {L"Ryzen 7 5700G", L"AM4", 2021},
+    {L"Ryzen 7 5700X", L"AM4", 2022}, {L"Ryzen 7 5800X", L"AM4", 2020},
+    {L"Ryzen 7 5800X3D", L"AM4", 2022},
+    {L"Ryzen 9 3900X", L"AM4", 2019}, {L"Ryzen 9 3950X", L"AM4", 2019},
+    {L"Ryzen 9 5900X", L"AM4", 2020}, {L"Ryzen 9 5950X", L"AM4", 2020},
+
+    // 2020-2021: LGA1200
+    {L"Celeron G5900", L"LGA1200", 2020}, {L"Celeron G5905", L"LGA1200", 2020},
+    {L"Celeron G5920", L"LGA1200", 2020}, {L"Celeron G5925", L"LGA1200", 2020},
+    {L"Pentium Gold G6400", L"LGA1200", 2020}, {L"Pentium Gold G6405", L"LGA1200", 2021},
+    {L"Pentium Gold G6600", L"LGA1200", 2020},
+    {L"Core i3-10100", L"LGA1200", 2020}, {L"Core i3-10100F", L"LGA1200", 2020},
+    {L"Core i3-10105", L"LGA1200", 2021}, {L"Core i3-10105F", L"LGA1200", 2021},
+    {L"Core i3-10300", L"LGA1200", 2020}, {L"Core i3-10320", L"LGA1200", 2020},
+    {L"Core i5-10400", L"LGA1200", 2020}, {L"Core i5-10400F", L"LGA1200", 2020},
+    {L"Core i5-10500", L"LGA1200", 2020}, {L"Core i5-10600", L"LGA1200", 2020},
+    {L"Core i5-10600K", L"LGA1200", 2020}, {L"Core i5-10600KF", L"LGA1200", 2020},
+    {L"Core i7-10700", L"LGA1200", 2020}, {L"Core i7-10700F", L"LGA1200", 2020},
+    {L"Core i7-10700K", L"LGA1200", 2020}, {L"Core i7-10700KF", L"LGA1200", 2020},
+    {L"Core i9-10850K", L"LGA1200", 2020}, {L"Core i9-10900", L"LGA1200", 2020},
+    {L"Core i9-10900K", L"LGA1200", 2020}, {L"Core i9-10900KF", L"LGA1200", 2020},
+    {L"Core i5-11400", L"LGA1200", 2021}, {L"Core i5-11400F", L"LGA1200", 2021},
+    {L"Core i5-11500", L"LGA1200", 2021}, {L"Core i5-11600", L"LGA1200", 2021},
+    {L"Core i5-11600K", L"LGA1200", 2021}, {L"Core i5-11600KF", L"LGA1200", 2021},
+    {L"Core i7-11700", L"LGA1200", 2021}, {L"Core i7-11700F", L"LGA1200", 2021},
+    {L"Core i7-11700K", L"LGA1200", 2021}, {L"Core i7-11700KF", L"LGA1200", 2021},
+    {L"Core i9-11900", L"LGA1200", 2021}, {L"Core i9-11900K", L"LGA1200", 2021},
+    {L"Core i9-11900KF", L"LGA1200", 2021},
+
+    // 2021-2024: LGA1700
+    {L"Celeron G6900", L"LGA1700", 2022}, {L"Pentium Gold G7400", L"LGA1700", 2022},
+    {L"Processor 300", L"LGA1700", 2024},
+    {L"Core i3-12100", L"LGA1700", 2022}, {L"Core i3-12100F", L"LGA1700", 2022},
+    {L"Core i3-13100", L"LGA1700", 2023}, {L"Core i3-13100F", L"LGA1700", 2023},
+    {L"Core i3-14100", L"LGA1700", 2024}, {L"Core i3-14100F", L"LGA1700", 2024},
+    {L"Core i5-12400", L"LGA1700", 2022}, {L"Core i5-12400F", L"LGA1700", 2022},
+    {L"Core i5-12500", L"LGA1700", 2022}, {L"Core i5-12600", L"LGA1700", 2022},
+    {L"Core i5-12600K", L"LGA1700", 2021}, {L"Core i5-12600KF", L"LGA1700", 2021},
+    {L"Core i5-13400", L"LGA1700", 2023}, {L"Core i5-13400F", L"LGA1700", 2023},
+    {L"Core i5-13500", L"LGA1700", 2023}, {L"Core i5-13600K", L"LGA1700", 2022},
+    {L"Core i5-13600KF", L"LGA1700", 2022}, {L"Core i5-14400", L"LGA1700", 2024},
+    {L"Core i5-14400F", L"LGA1700", 2024}, {L"Core i5-14500", L"LGA1700", 2024},
+    {L"Core i5-14600K", L"LGA1700", 2023}, {L"Core i5-14600KF", L"LGA1700", 2023},
+    {L"Core i7-12700", L"LGA1700", 2022}, {L"Core i7-12700F", L"LGA1700", 2022},
+    {L"Core i7-12700K", L"LGA1700", 2021}, {L"Core i7-12700KF", L"LGA1700", 2021},
+    {L"Core i7-13700", L"LGA1700", 2023}, {L"Core i7-13700F", L"LGA1700", 2023},
+    {L"Core i7-13700K", L"LGA1700", 2022}, {L"Core i7-13700KF", L"LGA1700", 2022},
+    {L"Core i7-14700", L"LGA1700", 2024}, {L"Core i7-14700F", L"LGA1700", 2024},
+    {L"Core i7-14700K", L"LGA1700", 2023}, {L"Core i7-14700KF", L"LGA1700", 2023},
+    {L"Core i9-12900", L"LGA1700", 2022}, {L"Core i9-12900K", L"LGA1700", 2021},
+    {L"Core i9-12900KF", L"LGA1700", 2021}, {L"Core i9-13900", L"LGA1700", 2023},
+    {L"Core i9-13900K", L"LGA1700", 2022}, {L"Core i9-13900KF", L"LGA1700", 2022},
+    {L"Core i9-14900", L"LGA1700", 2024}, {L"Core i9-14900K", L"LGA1700", 2023},
+    {L"Core i9-14900KF", L"LGA1700", 2023},
+
+    // 2022-2026: AM5 и LGA1851 (Core Ultra 200S)
+    {L"Ryzen 5 7500F", L"AM5", 2023}, {L"Ryzen 5 7600", L"AM5", 2023},
+    {L"Ryzen 5 7600X", L"AM5", 2022}, {L"Ryzen 5 8400F", L"AM5", 2024},
+    {L"Ryzen 5 8500G", L"AM5", 2024}, {L"Ryzen 5 8600G", L"AM5", 2024},
+    {L"Ryzen 5 9600X", L"AM5", 2024}, {L"Ryzen 7 7700", L"AM5", 2023},
+    {L"Ryzen 7 7700X", L"AM5", 2022}, {L"Ryzen 7 7800X3D", L"AM5", 2023},
+    {L"Ryzen 7 8700F", L"AM5", 2024}, {L"Ryzen 7 8700G", L"AM5", 2024},
+    {L"Ryzen 7 9700X", L"AM5", 2024}, {L"Ryzen 7 9800X3D", L"AM5", 2024},
+    {L"Ryzen 9 7900", L"AM5", 2023}, {L"Ryzen 9 7900X", L"AM5", 2022},
+    {L"Ryzen 9 7900X3D", L"AM5", 2023}, {L"Ryzen 9 7950X", L"AM5", 2022},
+    {L"Ryzen 9 7950X3D", L"AM5", 2023}, {L"Ryzen 9 9900X", L"AM5", 2024},
+    {L"Ryzen 9 9950X", L"AM5", 2024},
+    {L"Core Ultra 5 245K", L"LGA1851", 2024}, {L"Core Ultra 5 245KF", L"LGA1851", 2024},
+    {L"Core Ultra 7 265K", L"LGA1851", 2024}, {L"Core Ultra 7 265KF", L"LGA1851", 2024},
+    {L"Core Ultra 9 285K", L"LGA1851", 2024},
+
+    // Мобильные / BGA процессоры (2006-2026)
+    {L"Core i3-1115G4", L"BGA", 2020}, {L"Core i5-1135G7", L"BGA", 2020},
+    {L"Core i7-1165G7", L"BGA", 2020}, {L"Core i5-1235U", L"BGA", 2022},
+    {L"Core i5-1240P", L"BGA", 2022}, {L"Core i7-1255U", L"BGA", 2022},
+    {L"Core i7-12700H", L"BGA", 2022}, {L"Core i7-13620H", L"BGA", 2023},
+    {L"Core i7-13700H", L"BGA", 2023}, {L"Ryzen 5 5500U", L"BGA", 2021},
+    {L"Ryzen 5 5600H", L"BGA", 2021}, {L"Ryzen 7 5800H", L"BGA", 2021},
+    {L"Ryzen 5 7520U", L"BGA", 2023}, {L"Ryzen 7 7730U", L"BGA", 2023},
+};
+
+bool sockDbExec(const char* sql) {
+    char* err = nullptr;
+    int rc = sqlite3_exec(gsdb, sql, 0, 0, &err);
+    if (err) sqlite3_free(err);
+    return rc == SQLITE_OK;
+}
+
+void reloadSocketCache() {
+    gSocketMap.clear();
+    gSocketList.clear();
+    if (!gsdb) return;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(gsdb, "SELECT cpu_norm, socket FROM cpu_sockets ORDER BY length(cpu_norm) DESC", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const wchar_t* k = (const wchar_t*)sqlite3_column_text16(st, 0);
+            const wchar_t* v = (const wchar_t*)sqlite3_column_text16(st, 1);
+            if (k && v && *k && *v) {
+                S ks(k), vs(v);
+                gSocketMap[ks] = vs;
+                gSocketList.emplace_back(ks, vs);
+            }
+        }
+        sqlite3_finalize(st);
+    }
+}
+
+void importSocketSeedIfPresent() {
+    error_code ec;
+    if (!gsdb || !fs::exists(SOCKSEED, ec)) return;
+    wistringstream ss(decode(readFile(SOCKSEED)));
+    S line;
+    sockDbExec("BEGIN IMMEDIATE");
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(gsdb, "INSERT OR REPLACE INTO cpu_sockets(cpu_norm, cpu_model, socket, year, source) VALUES(?1,?2,?3,?4,'seed')", -1, &st, nullptr) == SQLITE_OK) {
+        while (getline(ss, line)) {
+            line = trim(line);
+            if (line.empty() || line[0] == L'#') continue;
+            wchar_t delim = line.find(L';') != S::npos ? L';' : (line.find(L'\t') != S::npos ? L'\t' : L',');
+            vector<S> cols;
+            size_t a = 0;
+            while (true) {
+                size_t b = line.find(delim, a);
+                cols.push_back(trim(line.substr(a, b == S::npos ? S::npos : b - a)));
+                if (b == S::npos) break;
+                a = b + 1;
+            }
+            if (cols.size() < 2) continue;
+            S model = cols[0], sock = cols[1];
+            int yr = cols.size() >= 3 ? _wtoi(cols[2].c_str()) : 2000;
+            if (yr < 2000) yr = 2000;
+            S kn = normCpuKey(model);
+            if (kn.empty() || sock.empty()) continue;
+            if (lower(model) == L"processor" || lower(model) == L"cpu") continue;
+            sqlite3_bind_text16(st, 1, kn.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text16(st, 2, model.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text16(st, 3, sock.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(st, 4, yr);
+            sqlite3_step(st);
+            sqlite3_reset(st);
+        }
+        sqlite3_finalize(st);
+    }
+    sockDbExec("COMMIT");
+}
+
+bool openSocketDb() {
+    if (sqlite3_open16(SOCKDBFILE, &gsdb) != SQLITE_OK) return false;
+    sqlite3_busy_timeout(gsdb, 3000);
+    if (!sockDbExec("CREATE TABLE IF NOT EXISTS cpu_sockets ("
+                    "cpu_norm TEXT PRIMARY KEY, "
+                    "cpu_model TEXT NOT NULL DEFAULT '', "
+                    "socket TEXT NOT NULL DEFAULT '', "
+                    "year INTEGER NOT NULL DEFAULT 2000, "
+                    "source TEXT NOT NULL DEFAULT 'builtin')")) return false;
+
+    int cnt = 0;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(gsdb, "SELECT COUNT(*) FROM cpu_sockets", -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) cnt = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+
+    if (cnt == 0) {
+        sockDbExec("BEGIN IMMEDIATE");
+        bool ok = true;
+        sqlite3_stmt* ins = nullptr;
+        if (sqlite3_prepare_v2(gsdb, "INSERT OR REPLACE INTO cpu_sockets(cpu_norm, cpu_model, socket, year, source) VALUES(?1,?2,?3,?4,'builtin')", -1, &ins, nullptr) == SQLITE_OK) {
+            for (const auto& e : kBuiltinCpuSockets) {
+                S kn = normCpuKey(e.model);
+                if (kn.empty()) continue;
+                sqlite3_bind_text16(ins, 1, kn.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text16(ins, 2, e.model, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text16(ins, 3, e.socket, -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(ins, 4, e.year);
+                if (sqlite3_step(ins) != SQLITE_DONE) { ok = false; break; }
+                sqlite3_reset(ins);
+            }
+            sqlite3_finalize(ins);
+        } else ok = false;
+        sockDbExec(ok ? "COMMIT" : "ROLLBACK");
+    }
+
+    importSocketSeedIfPresent();
+    reloadSocketCache();
+    return true;
+}
+
+// Поиск сокета по модели процессора в офлайн-базе sockets.sqlite3
+S lookupSocketInDb(const S& cpuRaw) {
+    S key = normCpuKey(cpuRaw);
+    if (key.empty()) return L"";
+    auto it = gSocketMap.find(key);
+    if (it != gSocketMap.end()) return it->second;
+    for (const auto& kv : gSocketList) {
+        if (!kv.first.empty() && key.find(kv.first) != S::npos) return kv.second;
+    }
+    return L"";
+}
+
+// ---------- база данных ПК (SQLite) ----------
 static const char* COLN[NF] = {"dept", "fio", "pos", "loc", "phone", "inv", "serial", "name", "uptime", "cpu", "socket",
     "mb", "ramtype", "ramsize", "ramfreq", "ramslots", "diskcnt", "diskif", "diskmodel", "disksize", "gpu",
     "vram", "monmodel", "mondiag", "monsn", "os", "osbuild", "ip", "ping", "date", "file"};
@@ -219,7 +637,7 @@ void loadTsv(const fs::path& path, vector<Pc>& out) {
             if (b == S::npos) break;
             a = b + 1;
         }
-        auto fromPrevFormat = [&](const Pc& q) {           // перенос в текущий формат (добавлены F_OSBUILD и F_UPTIME)
+        auto fromPrevFormat = [&](const Pc& q) {
             Pc n(NF);
             for (int k = 0; k < (int)q.size(); k++) {
                 int dst = k;
@@ -253,7 +671,7 @@ void migrateOldTsv() {
     loadTsv(OLD_TSV, old);
     if (old.empty()) return;
     db = old;
-    if (saveDb()) fs::rename(OLD_TSV, fs::path(OLD_TSV).wstring() + L".bak", ec);   // чтобы не переносить повторно
+    if (saveDb()) fs::rename(OLD_TSV, fs::path(OLD_TSV).wstring() + L".bak", ec);
 }
 int findByName(const S& n) {
     S ln = lower(n);
@@ -273,7 +691,6 @@ S fileDate(const fs::path& p) {
     wcsftime(buf, 32, L"%Y-%m-%d %H:%M", tmv);
     return buf;
 }
-// "Название  (подробности)" -> название и подробности
 void splitParen(const S& v, S& name, S& det) {
     size_t p = v.rfind(L'(');
     if (!v.empty() && v.back() == L')' && p != S::npos) {
@@ -286,7 +703,7 @@ vector<S> splitBy(const S& v, wchar_t ch) {
     while (getline(ss, x, ch)) r.push_back(trim(x));
     return r;
 }
-vector<S> splitGaps(const S& v) {              // разбивает по пробелам, идущим подряд (2 и больше)
+vector<S> splitGaps(const S& v) {
     vector<S> r; S cur; size_t i = 0;
     while (i < v.size()) {
         if (v[i] == L' ' && i + 1 < v.size() && v[i + 1] == L' ') {
@@ -304,18 +721,11 @@ S joinList(const vector<S>& v) {
     for (auto& x : v) if (!x.empty()) r += (r.empty() ? L"" : L"; ") + x;
     return r;
 }
-S normKey(const S& s) {                        // нижний регистр без пробелов и знаков препинания
-    S r;
-    for (wchar_t c : lower(s))
-        if (!wcschr(L" \t.,;:-_/\\()[]\"'#\u2116", c)) r += c;
-    return r;
-}
-S ramGb(const S& v) {   // "16128 МБ" -> "16 ГБ"
+S ramGb(const S& v) {
     double n = wcstod(v.c_str(), nullptr);
     if (has(v, L"МБ") || has(v, L"MB")) return to_wstring((long)((n + 512) / 1024)) + L" ГБ";
     return v;
 }
-// Поиск токенов вида DDR3 / DDR4 / DDR5 / LPDDR4 / LPDDR5 / DDR* в произвольной строке
 void collectDdrTokens(const S& text, vector<S>& out) {
     S lo = lower(text);
     for (size_t i = 0; i < lo.size(); i++) {
@@ -336,19 +746,16 @@ S diskIface(const S& part) {
     if (has(part, L"sata")) return L"SATA";
     return part;
 }
-// интерфейс по полю «Тип устройства» из раздела ATA: "SATA-III", "NVMe v1.4.0"...
 S ataIface(const S& v) {
     if (has(v, L"nvme")) return L"M.2 (NVMe)";
     if (has(v, L"sata")) return L"SATA";
     if (has(v, L"pata") || has(v, L"ide") || has(v, L"ata/atapi")) return L"IDE";
     return v;
 }
-// интерфейс по модели диска, если репорт его не указал
 S guessIface(const S& model) {
     S m = lower(model);
     auto in = [&](const wchar_t* k) { return m.find(k) != S::npos; };
     if (in(L"nvme")) return L"M.2 (NVMe)";
-    // WD/SanDisk: WDS500G2B0C - последняя буква: A = SATA 2.5", B = M.2 SATA, C/D/E = M.2 NVMe (SN350, SN550, SN570, SN750...)
     size_t p = m.find(L"wds");
     if (p != S::npos) {
         size_t i = p + 3, d = i;
@@ -361,7 +768,7 @@ S guessIface(const S& model) {
             if (l >= L'c' && l <= L'e') return L"M.2 (NVMe)";
         }
     }
-    for (size_t k = 0; k + 4 < m.size(); k++)     // WD SN350 / SN550 / SN770 ...: "sn" + 3 цифры
+    for (size_t k = 0; k + 4 < m.size(); k++)
         if (m[k] == L's' && m[k + 1] == L'n' && iswdigit(m[k + 2]) && iswdigit(m[k + 3]) && iswdigit(m[k + 4]) &&
             (k == 0 || !iswalpha(m[k - 1]))) return L"M.2 (NVMe)";
     static const wchar_t* nv[] = {L"ssd 970", L"ssd 980", L"ssd 990", L"mzvl", L"mzvp", L"mzvk", L"mzql", L"pm9", L"pm8",
@@ -379,72 +786,36 @@ S resolveIface(const S& fromSummary, const S& model, const map<S, S>& ata, const
     for (auto& a : aspiNvme) if (a.size() > 3 && nm.find(a) == 0) return L"M.2 (NVMe)";
     return guessIface(model);
 }
-bool validSock(const S& v) {
-    S t = trim(v);
-    if (t.empty()) return false;
-    if (has(t, L"cache") || has(t, L"кэш")) return false;
-    for (auto k : {L"unknown", L"неизвест", L"other", L"none", L"n/a", L"не определ", L"not specified", L"<out of spec>"})
-        if (has(t, k)) return false;
-    return true;
-}
-// запасной вариант: сокет по модели процессора (когда в репорте его нет)
-S socketFromCpu(const S& cpuIn) {
+
+// Запасная эвристика только если процессора нет в sockets.sqlite3
+S fallbackSocketFromCpu(const S& cpuIn) {
     S c = lower(cpuIn);
-    auto run = [&](size_t p, S& dg, S& suf) {
-        size_t i = p;
-        dg.clear(); suf.clear();
-        while (i < c.size() && iswdigit(c[i])) dg += c[i++];
-        while (i < c.size() && iswalpha(c[i])) suf += c[i++];
+    auto mobile = [&](size_t pos) {
+        size_t i = pos;
+        while (i < c.size() && (iswdigit(c[i]) || c[i] == L'-')) i++;
+        if (i < c.size() && wcschr(L"uyhpgc", c[i]) != nullptr) return true;
+        return false;
     };
-    auto mobile = [](const S& suf) { return !suf.empty() && wcschr(L"uyhpgc", suf[0]) != nullptr; };
-    S dg, suf;
     for (auto k : {L"i3-", L"i5-", L"i7-", L"i9-"}) {
         size_t p = c.find(k);
         if (p == S::npos) continue;
-        run(p + 3, dg, suf);
-        if (mobile(suf)) return L"BGA";
+        if (mobile(p + 3)) return L"BGA";
+        S dg;
+        for (size_t i = p + 3; i < c.size() && iswdigit(c[i]); i++) dg += c[i];
         int gen = dg.size() == 4 ? dg[0] - L'0' : dg.size() == 5 ? (dg[0] - L'0') * 10 + (dg[1] - L'0') : 0;
         if (gen == 2 || gen == 3) return L"LGA1155";
         if (gen == 4 || gen == 5) return L"LGA1150";
         if (gen >= 6 && gen <= 9) return L"LGA1151";
         if (gen == 10 || gen == 11) return L"LGA1200";
         if (gen >= 12 && gen <= 14) return L"LGA1700";
-        return L"";
-    }
-    size_t p = c.find(L"ryzen");
-    if (p != S::npos) {
-        for (size_t i = p + 5; i < c.size(); i++) {
-            if (!iswdigit(c[i])) continue;
-            run(i, dg, suf);
-            if (dg.size() < 4) { i += dg.size(); continue; }       // «5» в «Ryzen 5» - это линейка
-            if (mobile(suf)) return L"BGA";
-            if (dg[0] >= L'1' && dg[0] <= L'5') return L"AM4";
-            if (dg[0] >= L'7' && dg[0] <= L'9') return L"AM5";
-            return L"";
-        }
-    }
-    if (c.find(L"athlon") != S::npos) {
-        for (size_t i = 0; i < c.size(); i++)
-            if (iswdigit(c[i])) { run(i, dg, suf); if (!suf.empty() && suf[0] == L'g') return L"AM4"; break; }
-    }
-    if (c.find(L"pentium") != S::npos || c.find(L"celeron") != S::npos) {
-        for (size_t i = 0; i + 4 < c.size(); i++)
-            if (c[i] == L'g' && iswdigit(c[i + 1]) && iswdigit(c[i + 2]) && iswdigit(c[i + 3]) && iswdigit(c[i + 4])) {
-                wchar_t d0 = c[i + 1], d1 = c[i + 2];
-                if (d0 == L'3') return L"LGA1150";
-                if (d0 == L'4') return L"LGA1151";
-                if (d0 == L'5') return d1 == L'9' ? L"LGA1200" : L"LGA1151";
-                if (d0 == L'6') return L"LGA1200";
-                if (d0 == L'7') return L"LGA1700";
-            }
     }
     return L"";
 }
-// "Microsoft Windows 11 Enterprise 10.0.26200.8655 (Win11 25H2 2025 Update)" -> "Windows 11 25H2 26200.8655"
+
 S osVersionBuild(const S& full, const S& productHint = L"") {
     size_t n = full.size();
     S build, before;
-    for (size_t i = 0; i < n && build.empty(); i++) {            // номер сборки: четыре числа через точку, берём два последних
+    for (size_t i = 0; i < n && build.empty(); i++) {
         if (!iswdigit(full[i]) || (i > 0 && (iswdigit(full[i - 1]) || full[i - 1] == L'.'))) continue;
         size_t p = i;
         vector<S> g;
@@ -458,13 +829,13 @@ S osVersionBuild(const S& full, const S& productHint = L"") {
         if (g.size() == 4) { build = g[2] + L"." + g[3]; before = trim(full.substr(0, i)); }
     }
     if (build.empty()) return L"";
-    S ver;                                                         // версия вида 25H2, 22H2, 21H1
+    S ver;
     for (size_t i = 0; i + 3 < n && ver.empty(); i++)
         if (iswdigit(full[i]) && iswdigit(full[i + 1]) && towlower(full[i + 2]) == L'h' && iswdigit(full[i + 3]) &&
             (i == 0 || !iswalnum(full[i - 1])) && (i + 4 == n || !iswalnum(full[i + 4])))
             ver = full.substr(i, 4);
     for (auto& c : ver) c = towupper(c);
-    S name = before.empty() ? trim(productHint) : before;          // «Windows 11» без «Microsoft» и редакции (Enterprise, Pro...)
+    S name = before.empty() ? trim(productHint) : before;
     if (lower(name).rfind(L"microsoft ", 0) == 0) name = trim(name.substr(10));
     S product;
     auto toks = splitBy(name, L' ');
@@ -489,27 +860,27 @@ Pc parseReport(const fs::path& path) {
     vector<Dk> disks;
     vector<S> gpuM, gpuV, aspiNvme, ddrFound;
     vector<Mon> mons;
-    map<S, S> ataType;                       // нормализованная модель -> интерфейс из раздела ATA
-    S sock1, sock2, sock3, sockAny, ataModel, osFull, osAlt;
+    map<S, S> ataType;
+    S ataModel, osFull, osAlt;
     bool ataGot = false;
     while (getline(ss, line)) {
         S t = trim(line);
         if (t.empty()) continue;
-        collectDdrTokens(t, ddrFound);                               // ищем DDR* во всех местах файла
-        if (t.rfind(L"--------[", 0) == 0) {                        // раздел
+        collectDdrTokens(t, ddrFound);
+        if (t.rfind(L"--------[", 0) == 0) {
             size_t a = t.find(L"[ "), b = t.find(L" ]");
             sect = (a != S::npos && b != S::npos) ? t.substr(a + 2, b - a - 2) : L"";
             sub.clear();
             continue;
         }
-        if (t[0] == L'[' && t.back() == L']') {                       // подраздел
+        if (t[0] == L'[' && t.back() == L']') {
             sub = trim(t.substr(1, t.size() - 2));
             if (sect == L"Монитор") mons.push_back(Mon());
             ataModel.clear(); ataGot = false;
             if (sect == L"ATA") { S n, d; splitParen(sub, n, d); ataModel = normKey(n); }
             continue;
         }
-        if (sect == L"ASPI") {                                        // "02  00  00  Дисковый накопитель  NVMe  Samsung SSD 980  FXO7"
+        if (sect == L"ASPI") {
             auto f = splitGaps(t);
             for (size_t k = 0; k + 2 < f.size(); k++)
                 if (f[k] == L"Дисковый накопитель") { if (lower(f[k + 1]) == L"nvme") aspiNvme.push_back(normKey(f[k + 2])); break; }
@@ -524,16 +895,13 @@ Pc parseReport(const fs::path& path) {
         if (val.empty()) continue;
         auto K = [&](const wchar_t* k) { return key == lower(k); };
 
-        if (K(L"Тип разъёма") && sockAny.empty() && validSock(val)) sockAny = val;       // строка «Тип разъёма» в любом разделе
-
-        // версия и сборка ОС: строка «Операционная система ... 10.0.26200.8655 (Win11 25H2 ...)» в любом разделе
         if (K(L"Операционная система") && osFull.empty() && !osVersionBuild(val).empty()) osFull = val;
         if (sect.rfind(L"Операционная система", 0) == 0 && osAlt.empty() && (K(L"Версия ОС") || K(L"Версия Windows") || K(L"Версия")) &&
             !osVersionBuild(val, L"x").empty()) osAlt = val;
 
         if (sect.rfind(L"Суммарная информация", 0) == 0) {
-            if (K(L"Имя компьютера") && r[F_NAME].empty()) r[F_NAME] = val;
-            else if (K(L"Операционная система") && r[F_OS].empty()) r[F_OS] = val;
+            // Имя компьютера из репорта не берём — указывается вручную
+            if (K(L"Операционная система") && r[F_OS].empty()) r[F_OS] = val;
             else if (K(L"Тип ЦП") && r[F_CPU].empty()) r[F_CPU] = trim(val.substr(0, val.find(L',')));
             else if (K(L"Системная плата") && r[F_MB].empty()) r[F_MB] = val;
             else if (K(L"Первичный адрес IP") && r[F_IP].empty()) r[F_IP] = val;
@@ -560,18 +928,10 @@ Pc parseReport(const fs::path& path) {
                 disks.push_back({n, size, iface});
             }
         } else if (sect == L"DMI") {
-            if (sub.rfind(L"Процессоры /", 0) == 0) {
-                if (K(L"Тип разъёма") && sock2.empty() && validSock(val)) sock2 = val;
-                if (K(L"Установка") && sock3.empty() && lower(val).rfind(L"socket", 0) == 0 && validSock(val.substr(6)))
-                    sock3 = trim(val.substr(6));
-            }
             if (sub.rfind(L"Устройства памяти /", 0) == 0) {
                 if (K(L"Текущая частота") && r[F_RAMFREQ].empty()) r[F_RAMFREQ] = val;
-                if (K(L"Размер") && wcstod(val.c_str(), nullptr) > 0) ramSlots++;          // занятый слот
+                if (K(L"Размер") && wcstod(val.c_str(), nullptr) > 0) ramSlots++;
             }
-        } else if (sect.rfind(L"ЦП", 0) == 0) {                      // «Физическая информация о ЦП» / «Тип корпуса»
-            if (K(L"Тип разъёма") && sock2.empty() && validSock(val)) sock2 = val;
-            if (K(L"Тип корпуса") && sock1.empty() && validSock(val)) sock1 = val;
         } else if (sect == L"Монитор" && !mons.empty()) {
             Mon& m = mons.back();
             if (K(L"Модель")) m.model = val;
@@ -589,8 +949,11 @@ Pc parseReport(const fs::path& path) {
     for (auto& m : mons) { mm.push_back(m.model.empty() ? m.name : m.model); md.push_back(m.diag); ms.push_back(m.sn); }
     for (auto& d : disks) { dm.push_back(d.model); ds.push_back(d.size); di.push_back(resolveIface(d.iface, d.model, ataType, aspiNvme)); }
     r[F_OSBUILD] = osVersionBuild(!osFull.empty() ? osFull : osAlt, r[F_OS]);
-    // Для всех процессоров приоритет отдаётся строке «Тип разъёма» (в подразделе процессора или в любом месте отчёта)
-    r[F_SOCKET] = !sock2.empty() ? sock2 : !sockAny.empty() ? sockAny : !sock1.empty() ? sock1 : !sock3.empty() ? sock3 : socketFromCpu(r[F_CPU]);
+
+    // Сверяем модель процессора с офлайн-базой сокетов и процессоров
+    S dbSock = lookupSocketInDb(r[F_CPU]);
+    r[F_SOCKET] = !dbSock.empty() ? dbSock : fallbackSocketFromCpu(r[F_CPU]);
+
     if (r[F_RAMTYPE].empty() && !ddrFound.empty()) r[F_RAMTYPE] = joinList(ddrFound);
     if (ramSlots > 0) r[F_RAMSLOTS] = to_wstring(ramSlots);
     r[F_GPU] = joinList(gpuM);
@@ -606,31 +969,47 @@ Pc parseReport(const fs::path& path) {
     r[F_DATE] = fileDate(path);
     return r;
 }
+
+// Сопоставляем файл репорта только с уже существующим в базе ПК (по имени из report_ИМЯ_... или по F_FILE)
+int matchExistingPcForReport(const fs::path& filePath, const Pc& parsed) {
+    S stem = filePath.stem().wstring();
+    auto parts = splitBy(stem, L'_');
+    S hintName = parts.size() >= 2 ? trim(parts[1]) : L"";
+    if (!hintName.empty()) {
+        int idx = findByName(hintName);
+        if (idx >= 0) return idx;
+    }
+    S fn = lower(parsed[F_FILE]);
+    if (!fn.empty()) {
+        for (size_t i = 0; i < db.size(); i++) {
+            if (lower(db[i][F_FILE]) == fn) return (int)i;
+        }
+    }
+    return -1;
+}
+
 S importReports() {
     error_code ec;
     if (!fs::is_directory(cfg.reports, ec)) return L"Папка репортов не найдена: " + cfg.reports;
-    int added = 0, upd = 0, files = 0;
+    int upd = 0, skippedNoPc = 0, files = 0;
     for (auto& e : fs::directory_iterator(cfg.reports, ec)) {
         if (!e.is_regular_file()) continue;
         if (lower(e.path().extension().wstring()) != L".txt") continue;
         files++;
         Pc p = parseReport(e.path());
-        if (p[F_NAME].empty()) {            // имя из файла report_ИМЯ_дата_время.txt
-            S st = e.path().stem().wstring();
-            auto parts = splitBy(st, L'_');
-            p[F_NAME] = parts.size() >= 2 ? parts[1] : st;
+        int i = matchExistingPcForReport(e.path(), p);
+        if (i < 0) { skippedNoPc++; continue; } // новые ПК из репорта не создаём — имя ПК задаётся вручную
+        if (!db[i][F_DATE].empty() && p[F_DATE] < db[i][F_DATE]) continue;
+        for (int f = F_DEPT; f < NF; f++) {
+            if (f == F_NAME || f == F_PING || f == F_UPTIME) continue; // имя ПК остаётся ручным
+            if (!p[f].empty()) db[i][f] = p[f];
         }
-        int i = findByName(p[F_NAME]);
-        if (i < 0) { db.push_back(p); added++; continue; }
-        if (p[F_DATE] < db[i][F_DATE]) continue;
-        for (int f = F_NAME + 1; f < NF; f++)
-            if (f != F_PING && f != F_UPTIME && !p[f].empty()) db[i][f] = p[f];
         upd++;
     }
     sortDbByName();
     saveDb();
-    return L"Импорт: файлов " + to_wstring(files) + L", добавлено " + to_wstring(added) +
-           L", обновлено " + to_wstring(upd);
+    return L"Импорт: файлов " + to_wstring(files) + L", обновлено " + to_wstring(upd) +
+           L", без ПК в базе " + to_wstring(skippedNoPc);
 }
 
 // ---------- импорт списка компьютеров из txt/csv ----------
@@ -658,7 +1037,7 @@ vector<vector<S>> parseCsv(const S& text, wchar_t delim) {
     if (!field.empty() || !row.empty()) endRow();
     return rows;
 }
-int headerField(const S& h) {                        // заголовок столбца -> поле базы (или -1)
+int headerField(const S& h) {
     S n = normKey(h);
     auto is = [&](initializer_list<const wchar_t*> v) { for (auto x : v) if (n == x) return true; return false; };
     auto pre = [&](initializer_list<const wchar_t*> v) { for (auto x : v) if (n.rfind(x, 0) == 0) return true; return false; };
@@ -677,8 +1056,6 @@ int headerField(const S& h) {                        // заголовок ст�
     return -1;
 }
 struct ListImport { int added = 0, updated = 0, skipped = 0; bool header = false; vector<S> newNames; };
-// txt: по одному имени на строку. csv: если есть строка заголовков (Имя ПК, Ф.И.О., Подразделение, IP, Инв. номер...),
-// то поля заполняются по заголовкам; без заголовков порядок столбцов: Имя ПК; Ф.И.О.; Подразделение; IP; Инв. номер.
 ListImport importListFile(const fs::path& path) {
     ListImport res;
     S text = decode(readFile(path));
@@ -816,7 +1193,6 @@ S formatUptimeSeconds(long long totalSec) {
     return buf;
 }
 
-// Разбор даты/времени загрузки из строки "Время загрузки системы: 02.12.2026, 08:15:30" (или EN формата)
 bool parseBootDateTime(const S& s, tm& outTm) {
     vector<int> nums;
     size_t i = 0;
@@ -829,9 +1205,9 @@ bool parseBootDateTime(const S& s, tm& outTm) {
     }
     if (nums.size() < 5) return false;
     int day = 0, mon = 0, year = 0;
-    if (nums[0] > 31) { year = nums[0]; mon = nums[1]; day = nums[2]; }            // YYYY-MM-DD
-    else if (nums[1] > 12) { mon = nums[0]; day = nums[1]; year = nums[2]; }       // MM/DD/YYYY (EN)
-    else { day = nums[0]; mon = nums[1]; year = nums[2]; }                         // DD.MM.YYYY (RU)
+    if (nums[0] > 31) { year = nums[0]; mon = nums[1]; day = nums[2]; }
+    else if (nums[1] > 12) { mon = nums[0]; day = nums[1]; year = nums[2]; }
+    else { day = nums[0]; mon = nums[1]; year = nums[2]; }
     int hour = nums[3], min = nums[4], sec = nums.size() >= 6 ? nums[5] : 0;
     S lo = lower(s);
     if (lo.find(L"pm") != S::npos && hour < 12) hour += 12;
@@ -848,14 +1224,10 @@ bool parseBootDateTime(const S& s, tm& outTm) {
     return true;
 }
 
-// Определение времени работы ПК:
-// 1) PowerShell: $remotePC='<Имя ПК>'; (Get-Date) - (Get-CimInstance Win32_OperatingSystem -ComputerName $remotePC).LastBootupTime
-// 2) Резервно через systeminfo /s <Имя ПК> по строке "Время загрузки системы:"
 S queryPcUptime(const S& pcName) {
     S host = trim(pcName);
     if (!validHost(host)) return L"ошибка: неверное имя";
 
-    // 1. PowerShell Get-CimInstance Win32_OperatingSystem
     S psScript = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
                  L"$remotePC='" + host + L"'; "
                  L"$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem -ComputerName $remotePC -ErrorAction Stop).LastBootupTime; "
@@ -868,7 +1240,6 @@ S queryPcUptime(const S& pcName) {
             return res;
     }
 
-    // 2. Поиск строки "Время загрузки системы:" в systeminfo
     S sysCmd = L"systeminfo.exe /s " + host;
     if (runHiddenCapture(sysCmd, 25000, CP_OEMCP, out)) {
         wistringstream ss(out);
@@ -898,14 +1269,13 @@ S queryPcUptime(const S& pcName) {
 // ---------- GUI ----------
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
        ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_EXPORT, ID_IMPORT_FILE, ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT,
-       ID_EDIT0 = 200 };   // ID_EDIT0 + номер поля ввода
+       ID_EDIT0 = 200 };
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
            WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5, WM_STATUS = WM_APP + 6,
            WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8;
 const int ID_LOGSTOP = 301, ID_LOGCLOSE = 302, ID_LOGCLEAR = 303, ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
           ID_COPY_ROW = 403, ID_COPY_CELL = 404, ID_OPEN_REPORT = 405;
 
-// поля, вводимые руками (7 штук) + имя ПК: порядок = порядок в окне
 static const int EDF[8] = {F_DEPT, F_FIO, F_POS, F_LOC, F_PHONE, F_INV, F_SERIAL, F_NAME};
 static const wchar_t* EDL[8] = {L"Подразделение, код:", L"Ф.И.О.:", L"Должность:", L"Местоположение:",
                                 L"Телефон:", L"Инвентарный №:", L"Серийный №:", L"Имя ПК:"};
@@ -916,8 +1286,8 @@ HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll
 HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
 int sortCol = 0;
-vector<int> view;   // строка списка -> индекс в db
-int lastCol = 0;    // столбец ячейки, на которую нажимали последний раз
+vector<int> view;
+int lastCol = 0;
 
 struct PingResult { vector<S> names; vector<char> ok; };
 struct UptimeResult { vector<S> names; vector<S> uptimes; };
@@ -1107,7 +1477,7 @@ S timeStr() {
 }
 void appendLog(const S& t) {
     if (!hLogEdit || !IsWindow(hLogEdit)) return;
-    if (GetWindowTextLengthW(hLogEdit) > 2000000) {          // не даём журналу расти бесконечно
+    if (GetWindowTextLengthW(hLogEdit) > 2000000) {
         SendMessageW(hLogEdit, EM_SETSEL, 0, 1000000);
         SendMessageW(hLogEdit, EM_REPLACESEL, FALSE, (LPARAM)L"");
     }
@@ -1152,7 +1522,7 @@ LRESULT CALLBACK LogProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
         else if (LOWORD(wp) == ID_LOGCLOSE) ShowWindow(hw, SW_HIDE);
         return 0;
     case WM_CLOSE:
-        ShowWindow(hw, SW_HIDE);      // содержимое сохраняется до следующего запуска
+        ShowWindow(hw, SW_HIDE);
         return 0;
     }
     return DefWindowProcW(hw, m, wp, lp);
@@ -1238,7 +1608,7 @@ RunRes runScript(const S& cmdline, const S& dir, DWORD timeoutMs, bool console, 
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     }
-    CloseHandle(job);   // добивает оставшиеся процессы (PsE, aida64 и т.д.)
+    CloseHandle(job);
     if (rd) CloseHandle(rd);
     if (nul) CloseHandle(nul);
     return r;
@@ -1252,14 +1622,13 @@ void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
         PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Репорт: " + hosts[i] + L" (" + to_wstring(i + 1) + L" из " + to_wstring(hosts.size()) + L")"));
         post(L"\r\n========== [" + timeStr() + L"] " + to_wstring(i + 1) + L"/" + to_wstring(hosts.size()) + L"  " + hosts[i] + L" ==========\r\n");
         if (!validHost(hosts[i])) { res->failed.push_back(hosts[i] + L": недопустимое имя"); post(L"Недопустимое имя ПК, пропуск\r\n"); continue; }
-        // в режиме журнала передаём /q: скрипт не делает pause
         S cmd = L"cmd.exe /s /c \"\"" + script + L"\" \"" + hosts[i] + L"\"" + (console ? L"" : L" /q") + L"\"";
         post(L"Папка: " + dir + L"\r\nКоманда: " + cmd + L"\r\n\r\n");
         string all;
         int lastStep = 0;
         auto onOut = [&](const string& b) {
             all += b;
-            size_t sp = all.rfind("Step ");               // «Step 3/6» из report.cmd -> прогресс внутри ПК
+            size_t sp = all.rfind("Step ");
             if (sp != string::npos && sp + 5 < all.size() && isdigit((unsigned char)all[sp + 5])) {
                 int k = all[sp + 5] - '0';
                 if (k != lastStep) { lastStep = k; PostMessageW(hw, WM_REPORT_PROGRESS, (WPARAM)(i * 6 + (k - 1)), (LPARAM)(hosts.size() * 6)); }
@@ -1285,7 +1654,7 @@ void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
             case 6: why = L"не удалось скопировать AIDA64: файлы заняты драйвером от прошлого запуска, перезагрузите ПК"; break;
             default: why = L"ошибка, код " + to_wstring(rr.code);
         }
-        if (why.empty() && all.find("PING ERROR") != string::npos) why = L"нет ответа на ping";      // старый report.cmd
+        if (why.empty() && all.find("PING ERROR") != string::npos) why = L"нет ответа на ping";
         if (why.empty() && all.find("SHARE ERROR") != string::npos) why = L"нет доступа к admin$";
         if (why.empty()) { res->okCount++; post(L"\r\n[" + timeStr() + L"] ГОТОВО: " + hosts[i] + L"\r\n"); }
         else { res->failed.push_back(hosts[i] + L": " + why); post(L"\r\n[" + timeStr() + L"] ОШИБКА: " + hosts[i] + L" - " + why + L"\r\n"); }
@@ -1361,6 +1730,8 @@ void doReport(bool all) {
 }
 void doImport() {
     syncCfg();
+    importSocketSeedIfPresent();
+    reloadSocketCache();
     S msg = importReports();
     refreshList();
     setStatus(msg);
@@ -1391,13 +1762,24 @@ void doUptime() {
 void doSave() {
     auto sel = selectedRows();
     if (sel.empty()) { info(L"Выберите компьютер в списке."); return; }
-    Pc& p = db[view[sel[0]]];
+    int idx = view[sel[0]];
+    Pc& p = db[idx];
+    S newName = clean(getText(hEd[7]));
+    if (newName.empty()) { info(L"Имя ПК не может быть пустым."); return; }
+    if (lower(newName) != lower(p[F_NAME])) {
+        int dup = findByName(newName);
+        if (dup >= 0 && dup != idx) {
+            info(L"Компьютер с именем «" + newName + L"» уже существует в базе.");
+            return;
+        }
+        p[F_NAME] = newName;
+    }
     for (int i = 0; i < 7; i++) p[EDF[i]] = clean(getText(hEd[i]));
+    sortDbByName();
     saveDb();
-    S n = p[F_NAME];
     refreshList();
-    selectByName(n);
-    setStatus(L"Сохранено: " + n);
+    selectByName(newName);
+    setStatus(L"Сохранено: " + newName);
 }
 // ---- маленькое модальное окно: ввод имени нового ПК ----
 struct InputCtx { S result; bool ok = false; HWND edit = 0; };
@@ -1413,15 +1795,15 @@ LRESULT CALLBACK InputProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
             SendMessageW(h2, WM_SETFONT, (WPARAM)gFont, TRUE);
             return h2;
         };
-        mk2(L"STATIC", L"Имя компьютера (hostname):", 0, 12, 12, 300, 20, 0);
-        c->edit = mk2(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 12, 36, 300, 24, 100, WS_EX_CLIENTEDGE);   // id не должен совпадать с IDOK/IDCANCEL
+        mk2(L"STATIC", L"Имя компьютера (вводится вручную):", 0, 12, 12, 300, 20, 0);
+        c->edit = mk2(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, 12, 36, 300, 24, 100, WS_EX_CLIENTEDGE);
         mk2(L"BUTTON", L"Добавить", BS_DEFPUSHBUTTON | WS_TABSTOP, 60, 74, 120, 28, IDOK);
         mk2(L"BUTTON", L"Отмена", BS_PUSHBUTTON | WS_TABSTOP, 192, 74, 120, 28, IDCANCEL);
         SetFocus(c->edit);
         return 0;
     }
     case WM_COMMAND:
-        if (HIWORD(wp) != BN_CLICKED) return 0;          // уведомления поля ввода (фокус, изменение) игнорируем
+        if (HIWORD(wp) != BN_CLICKED) return 0;
         if (LOWORD(wp) == IDOK) { c->result = clean(getText(c->edit)); c->ok = true; DestroyWindow(hw); }
         else if (LOWORD(wp) == IDCANCEL) DestroyWindow(hw);
         return 0;
@@ -1481,11 +1863,10 @@ void doAdd() {
     SetWindowTextW(hSearch, L"");
     refreshList();
     selectByName(n);
-    SetFocus(hEd[1]);                       // сразу можно вводить Ф.И.О. и остальные данные
+    SetFocus(hEd[1]);
     setStatus(L"Добавлен: " + n + L". Снимается репорт...");
-    startReport({n});                       // репорт запускается сразу после добавления
+    startReport({n});
 }
-// ---- контекстное меню списка и равноценные действия (Ctrl+C - ячейка, Ctrl+Shift+C - строка, Ctrl+P, Ctrl+Enter, двойной щелчок) ----
 bool setClipboard(const S& t) {
     if (!OpenClipboard(hMain)) return false;
     EmptyClipboard();
@@ -1498,13 +1879,13 @@ bool setClipboard(const S& t) {
     CloseClipboard();
     return true;
 }
-vector<int> selectedDb() {                          // индексы выбранных записей в db
+vector<int> selectedDb() {
     vector<int> v;
     for (int r : selectedRows())
         if (r >= 0 && r < (int)view.size() && view[r] >= 0 && view[r] < (int)db.size()) v.push_back(view[r]);
     return v;
 }
-bool hitCell(POINT screenPt, int& row, int& col) {   // какая ячейка списка под точкой
+bool hitCell(POINT screenPt, int& row, int& col) {
     LVHITTESTINFO ht{};
     ht.pt = screenPt;
     ScreenToClient(hList, &ht.pt);
@@ -1513,7 +1894,7 @@ bool hitCell(POINT screenPt, int& row, int& col) {   // какая ячейка 
     col = ht.iSubItem;
     return row >= 0;
 }
-void doCopyRow() {                                   // вся строка: значения всех столбцов через табуляцию (вставляется в Excel)
+void doCopyRow() {
     S t;
     auto sel = selectedDb();
     for (int i : sel) {
@@ -1523,7 +1904,7 @@ void doCopyRow() {                                   // вся строка: з�
     if (sel.empty()) return;
     if (setClipboard(t)) setStatus(L"Скопировано строк: " + to_wstring(sel.size()));
 }
-void doCopyCell() {                                  // содержимое ячейки выбранного столбца (по одной строке на запись)
+void doCopyCell() {
     int col = (lastCol >= 0 && lastCol < NF) ? lastCol : 0;
     S t;
     auto sel = selectedDb();
@@ -1531,7 +1912,7 @@ void doCopyCell() {                                  // содержимое я�
     if (sel.empty()) return;
     if (setClipboard(t)) setStatus(L"Скопировано: «" + S(LBL[col]) + L"»");
 }
-void doOpenReport() {                                // открыть файл репорта в программе по умолчанию
+void doOpenReport() {
     syncCfg();
     vector<fs::path> files;
     int missing = 0;
@@ -1557,14 +1938,14 @@ void doOpenReport() {                                // открыть файл 
 void showContextMenu(LPARAM lp) {
     POINT pt{(short)LOWORD(lp), (short)HIWORD(lp)};
     int row = -1, col = -1;
-    if (pt.x == -1 && pt.y == -1) {                  // вызвано клавишей «меню» / Shift+F10
+    if (pt.x == -1 && pt.y == -1) {
         int r = ListView_GetNextItem(hList, -1, LVNI_SELECTED);
         RECT rc{};
         if (r >= 0 && ListView_GetItemRect(hList, r, &rc, LVIR_BOUNDS)) { pt.x = rc.left + 20; pt.y = rc.bottom; ClientToScreen(hList, &pt); }
         else GetCursorPos(&pt);
     } else if (hitCell(pt, row, col)) {
         if (col >= 0 && col < NF) lastCol = col;
-        if (!(ListView_GetItemState(hList, row, LVIS_SELECTED) & LVIS_SELECTED)) {   // щелчок вне выделения - выбираем эту строку
+        if (!(ListView_GetItemState(hList, row, LVIS_SELECTED) & LVIS_SELECTED)) {
             inRefresh = true;
             ListView_SetItemState(hList, -1, 0, LVIS_SELECTED);
             ListView_SetItemState(hList, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -1612,10 +1993,10 @@ void doDel() {
     if (sel.empty()) { info(L"Выберите компьютеры в списке."); return; }
     S q = L"Удалить записей: " + to_wstring(sel.size()) + L"?";
     if (MessageBoxW(hMain, q.c_str(), L"pcbase", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-    set<S> names;                                  // запоминаем имена, а не индексы
+    set<S> names;
     for (int r : sel)
         if (r >= 0 && r < (int)view.size() && view[r] >= 0 && view[r] < (int)db.size()) names.insert(lower(db[view[r]][F_NAME]));
-    inRefresh = true;                              // индексы списка устареют - сначала очищаем его
+    inRefresh = true;
     ListView_DeleteAllItems(hList);
     view.clear();
     inRefresh = false;
@@ -1657,7 +2038,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         ncm.cbSize = sizeof ncm;
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
         gFont = CreateFontIndirectW(&ncm.lfMessageFont);
-        grpEdit = mk(L"BUTTON", L"Данные, вводимые вручную", BS_GROUPBOX, 0);
+        grpEdit = mk(L"BUTTON", L"Данные, вводимые вручную (включая Имя ПК)", BS_GROUPBOX, 0);
         grpInfo = mk(L"BUTTON", L"Все данные выбранного ПК", BS_GROUPBOX, 0);
         lblRep = mkLbl(L"Папка репортов:");
         hReports = mkEdit(ID_REPORTS);
@@ -1678,7 +2059,6 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         hSearch = mkEdit(ID_SEARCH);
         lblHint = mk(L"STATIC", L"Del удалить · Ins/Ctrl+N добавить · Ctrl+F поиск · Ctrl+S сохранить · Ctrl+R репорт · Ctrl+P ping · F5 импорт · Ctrl+C копировать ячейку · Ctrl+Shift+C строку · Ctrl+Enter или двойной щелчок - открыть репорт · правая кнопка - меню", SS_RIGHT, ID_HINT);
         for (int i = 0; i < 8; i++) { lblEd[i] = mkLbl(EDL[i]); hEd[i] = mkEdit(ID_EDIT0 + i); }
-        SendMessageW(hEd[7], EM_SETREADONLY, TRUE, 0);   // имя меняется только через «Добавить ПК...»
         btnSave = mkBtn(L"Сохранить", ID_SAVE);
         btnAdd = mkBtn(L"Добавить ПК...", ID_ADD);
         btnDel = mkBtn(L"Удалить", ID_DEL);
@@ -1713,7 +2093,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
         int id = LOWORD(wp), code = HIWORD(wp);
         if (id == ID_SEARCH) { if (code == EN_CHANGE && !inRefresh) refreshList(); return 0; }
-        if (code != BN_CLICKED && code != 1) break;            // 0 = кнопка, 1 = горячая клавиша
+        if (code != BN_CLICKED && code != 1) break;
         if (busy && id != ID_BROWSE_REP && id != ID_BROWSE_SCR && id != ID_SAVE && id != IDOK && id != IDCANCEL &&
             id != ID_FOCUS_SEARCH && id != ID_SELALL && id != ID_COPY_ROW && id != ID_COPY_CELL && id != ID_OPEN_REPORT) return 0;
         switch (id) {
@@ -1722,7 +2102,6 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             S s = browseScript();
             if (s.empty()) break;
             SetWindowTextW(hScript, s.c_str());
-            // скрипт копирует репорты в папку report рядом с собой
             S rep = trim(getText(hReports));
             if (rep.empty() || rep == L"report" || rep == L"reports")
                 SetWindowTextW(hReports, (fs::path(s).parent_path() / L"report").wstring().c_str());
@@ -1736,12 +2115,12 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_UPTIME_SEL: doUptime(); break;
         case ID_EXPORT: doExport(); break;
         case ID_IMPORT_FILE: doImportFile(); break;
-        case ID_COPY_CELL: {                           // Ctrl+C: в списке - ячейка, в полях ввода - обычное копирование текста
+        case ID_COPY_CELL: {
             HWND f = GetFocus();
             if (f && f != hList) SendMessageW(f, WM_COPY, 0, 0); else doCopyCell();
             break;
         }
-        case ID_COPY_ROW: doCopyRow(); break;                    // Ctrl+Shift+C: вся строка
+        case ID_COPY_ROW: doCopyRow(); break;
         case ID_OPEN_REPORT: doOpenReport(); break;
         case ID_FOCUS_SEARCH: SetFocus(hSearch); SendMessageW(hSearch, EM_SETSEL, 0, -1); break;
         case ID_SELALL: {
@@ -1750,14 +2129,14 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             else if (f) SendMessageW(f, EM_SETSEL, 0, -1);
             break;
         }
-        case IDOK: {                                   // Enter
+        case IDOK: {
             HWND f = GetFocus();
             if (f == hList) { if (!selectedRows().empty()) SetFocus(hEd[1]); }
             else if (f == hSearch) SetFocus(hList);
-            else for (int i = 0; i < 7; i++) if (f == hEd[i]) { doSave(); break; }
+            else for (int i = 0; i < 8; i++) if (f == hEd[i]) { doSave(); break; }
             break;
         }
-        case IDCANCEL:                                 // Esc
+        case IDCANCEL:
             if (!trim(getText(hSearch)).empty()) SetWindowTextW(hSearch, L"");
             SetFocus(hList);
             break;
@@ -1780,8 +2159,8 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt;
             GetCursorPos(&pt);
             int r = -1, c = -1;
-            if (hitCell(pt, r, c) && c >= 0 && c < NF) lastCol = c;                 // запоминаем ячейку для «Скопировать ячейку»
-            if (nm->code == NM_DBLCLK && r >= 0) PostMessageW(hw, WM_COMMAND, MAKEWPARAM(ID_OPEN_REPORT, 0), 0);   // двойной щелчок - открыть репорт
+            if (hitCell(pt, r, c) && c >= 0 && c < NF) lastCol = c;
+            if (nm->code == NM_DBLCLK && r >= 0) PostMessageW(hw, WM_COMMAND, MAKEWPARAM(ID_OPEN_REPORT, 0), 0);
         } else if (nm->code == LVN_KEYDOWN) {
             WORD vk = ((NMLVKEYDOWN*)lp)->wVKey;
             if (vk == VK_DELETE) PostMessageW(hw, WM_COMMAND, MAKEWPARAM(ID_DEL, 0), 0);
@@ -1880,7 +2259,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE: {
         WINDOWPLACEMENT pl{};
         pl.length = sizeof pl;
-        if (GetWindowPlacement(hw, &pl)) {                // размер/положение в обычном (не развёрнутом) состоянии
+        if (GetWindowPlacement(hw, &pl)) {
             cfg.winX = pl.rcNormalPosition.left;
             cfg.winY = pl.rcNormalPosition.top;
             cfg.winW = pl.rcNormalPosition.right - pl.rcNormalPosition.left;
@@ -1901,16 +2280,18 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(0, exe, MAX_PATH);
-    SetCurrentDirectoryW(fs::path(exe).parent_path().c_str());   // ini и база лежат рядом с exe
+    SetCurrentDirectoryW(fs::path(exe).parent_path().c_str());
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argc >= 4 && S(argv[1]) == L"--dump") {                  // отладка: pcbase.exe --dump репорт.txt вывод.txt
+    if (argc >= 4 && S(argv[1]) == L"--dump") {
+        openSocketDb();
         Pc p = parseReport(argv[2]);
         S t;
         for (int f = 0; f < NF; f++) t += S(LBL[f]) + L": " + p[f] + L"\r\n";
         ofstream o(argv[3], ios::binary);
         o << toUtf8(t);
+        if (gsdb) sqlite3_close(gsdb);
         return 0;
     }
 
@@ -1920,13 +2301,19 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     INITCOMMONCONTROLSEX ic{sizeof ic, ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&ic);
     loadCfg();
-    if (!openDb()) {
-        MessageBoxW(0, L"Не удалось открыть базу данных pcbase.sqlite3 рядом с программой.\nПроверьте права на запись в папку.",
+    if (!openSocketDb()) {
+        MessageBoxW(0, L"Не удалось открыть офлайн-базу сокетов sockets.sqlite3 рядом с программой.",
                     L"pcbase", MB_ICONERROR);
         return 1;
     }
+    if (!openDb()) {
+        MessageBoxW(0, L"Не удалось открыть базу данных pcbase.sqlite3 рядом с программой.\nПроверьте права на запись в папку.",
+                    L"pcbase", MB_ICONERROR);
+        if (gsdb) sqlite3_close(gsdb);
+        return 1;
+    }
     loadDb();
-    migrateOldTsv();            // перенос данных из старого pcbase.tsv, если он есть
+    migrateOldTsv();
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
@@ -1937,11 +2324,11 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     wc.hIcon = LoadIcon(0, IDI_APPLICATION);
     RegisterClassW(&wc);
 
-    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 1320, h = 760;     // размер окна как при последнем закрытии
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 1320, h = 760;
     if (cfg.winW >= 1250 && cfg.winH >= 620) {
         w = cfg.winW; h = cfg.winH;
         RECT rc = {cfg.winX, cfg.winY, cfg.winX + cfg.winW, cfg.winY + cfg.winH};
-        if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) { x = cfg.winX; y = cfg.winY; }   // не выходим за пределы экранов
+        if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) { x = cfg.winX; y = cfg.winY; }
     }
     HWND hw = CreateWindowExW(0, wc.lpszClassName, L"База компьютеров (AIDA64)", WS_OVERLAPPEDWINDOW,
                               x, y, w, h, 0, 0, hi, 0);
@@ -1960,11 +2347,12 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     HACCEL hAcc = CreateAcceleratorTableW(acc, (int)(sizeof acc / sizeof acc[0]));
     MSG m;
     while (GetMessageW(&m, 0, 0, 0) > 0) {
-        if (GetActiveWindow() == hw && TranslateAcceleratorW(hw, hAcc, &m)) continue;   // Ctrl+..., F5
-        if (IsDialogMessageW(hw, &m)) continue;                                         // Tab, Shift+Tab, Enter, Esc
+        if (GetActiveWindow() == hw && TranslateAcceleratorW(hw, hAcc, &m)) continue;
+        if (IsDialogMessageW(hw, &m)) continue;
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
+    if (gsdb) sqlite3_close(gsdb);
     sqlite3_close(gdb);
     return 0;
 }
