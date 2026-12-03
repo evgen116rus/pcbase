@@ -151,13 +151,6 @@ S nowStr() {
     wcsftime(b, 32, L"%Y-%m-%d %H:%M", tmv);
     return b;
 }
-S timeStr() {
-    time_t t = time(0);
-    tm* tmv = localtime(&t);
-    wchar_t b[32];
-    wcsftime(b, 32, L"%H:%M:%S", tmv);
-    return b;
-}
 S nowFullStr() {
     time_t t = time(0);
     tm* tmv = localtime(&t);
@@ -274,7 +267,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -647,31 +640,6 @@ bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText)
     return ok && exitCode == 0;
 }
 
-static bool runPowerShellFileUtf8Bom(const S& psScript, DWORD timeoutMs, S& outText) {
-    wchar_t tempDir[MAX_PATH] = {};
-    wchar_t tempFile[MAX_PATH] = {};
-    if (!GetTempPathW(MAX_PATH, tempDir) || !GetTempFileNameW(tempDir, L"pcb", 0, tempFile)) {
-        return false;
-    }
-    S scriptPath = S(tempFile) + L".ps1";
-    MoveFileExW(tempFile, scriptPath.c_str(), MOVEFILE_REPLACE_EXISTING);
-
-    string payload = "\xEF\xBB\xBF" + toUtf8(psScript);
-    {
-        ofstream ofs(fs::path(scriptPath), ios::binary | ios::trunc);
-        if (!ofs) {
-            DeleteFileW(scriptPath.c_str());
-            return false;
-        }
-        ofs.write(payload.data(), static_cast<streamsize>(payload.size()));
-    }
-
-    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + scriptPath + L"\"";
-    bool ok = runHiddenCapture(cmd, timeoutMs, CP_UTF8, outText);
-    DeleteFileW(scriptPath.c_str());
-    return ok;
-}
-
 // ---------- обновление sockets.sqlite3 через интернет + текстовый лог ----------
 struct SocketWebUpdateResult {
     int fetchedUrls = 0;
@@ -683,15 +651,9 @@ struct SocketWebUpdateResult {
 
 static S sanitizeUrlLine(const S& raw) {
     S s = trim(raw);
-    if (s.empty() || s[0] == L'#' || s[0] == L';') return L"";
-    size_t mdOpen = s.find(L"](");
-    if (mdOpen != S::npos) {
-        size_t mdClose = s.find(L')', mdOpen + 2);
-        if (mdClose != S::npos) s = trim(s.substr(mdOpen + 2, mdClose - (mdOpen + 2)));
-        else s = trim(s.substr(0, mdOpen));
-    }
-    while (!s.empty() && (s.front() == L'<' || s.front() == L'"' || s.front() == L'\'' || s.front() == L'[')) s.erase(0, 1);
-    while (!s.empty() && (s.back() == L'>' || s.back() == L'"' || s.back() == L'\'' || s.back() == L')' || s.back() == L']')) s.pop_back();
+    size_t bad = s.find(L"](");
+    if (bad != S::npos) s = s.substr(0, bad);
+    while (!s.empty() && (s.back() == L')' || s.back() == L']' || s.back() == L'>')) s.pop_back();
     return trim(s);
 }
 
@@ -706,7 +668,7 @@ static vector<S> getSocketSourceUrls(bool& hasCustomFile, size_t& customCount) {
         S line;
         while (getline(ss, line)) {
             line = sanitizeUrlLine(line);
-            if (line.empty()) continue;
+            if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
             if (lower(line).rfind(L"http://", 0) == 0 || lower(line).rfind(L"https://", 0) == 0) {
                 urls.push_back(line);
                 customCount++;
@@ -852,48 +814,39 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
         PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)urls.size());
         appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] Запрос URL: " + urls[i]);
 
-        S ps =
-            L"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n"
-            L"$OutputEncoding = [System.Text.Encoding]::UTF8\r\n"
-            L"try {\r\n"
-            L"  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13\r\n"
-            L"} catch {\r\n"
-            L"  try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}\r\n"
-            L"}\r\n"
-            L"$u = '" + escapePsSingleQuote(urls[i]) + L"'\r\n"
-            L"try {\r\n"
-            L"  $hdr = @{\r\n"
-            L"    'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'\r\n"
-            L"    'Accept' = 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7'\r\n"
-            L"  }\r\n"
-            L"  $resp = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 25 -Headers $hdr\r\n"
-            L"  $body = [string]$resp.Content\r\n"
-            L"  $stCode = if ($resp.StatusCode) { $resp.StatusCode } else { 200 }\r\n"
-            L"  Write-Output ('META:status=' + $stCode + ';len=' + $body.Length)\r\n"
-            L"  if ($body -match '<tr\\b') {\r\n"
-            L"    $rows = [regex]::Matches($body, '(?is)<tr[^>]*>(.*?)</tr>')\r\n"
-            L"    foreach ($r in $rows) {\r\n"
-            L"      $cells = [regex]::Matches($r.Groups[1].Value, '(?is)<t[dh][^>]*>(.*?)</t[dh]>')\r\n"
-            L"      if ($cells.Count -ge 2) {\r\n"
-            L"        $vals = foreach ($c in $cells) {\r\n"
-            L"          $txt = [regex]::Replace($c.Groups[1].Value, '(?is)<[^>]+>', ' ')\r\n"
-            L"          $txt = [System.Net.WebUtility]::HtmlDecode($txt) -replace '\\s+', ' '\r\n"
-            L"          $txt.Trim()\r\n"
-            L"        }\r\n"
-            L"        [string]::Join([char]9, $vals)\r\n"
-            L"      }\r\n"
-            L"    }\r\n"
-            L"  } else {\r\n"
-            L"    Write-Output $body\r\n"
-            L"  }\r\n"
-            L"} catch {\r\n"
-            L"  $detail = $_.Exception.Message\r\n"
-            L"  if ($_.Exception.InnerException) { $detail += ' | Inner: ' + $_.Exception.InnerException.Message }\r\n"
-            L"  Write-Output ('ERR:' + $detail)\r\n"
-            L"  exit 1\r\n"
-            L"}\r\n";
+        S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+               L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } "
+               L"$u='" + escapePsSingleQuote(urls[i]) + L"'; "
+               L"try { "
+               L"  $hdr=@{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'; 'Accept'='text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7' }; "
+               L"  $resp = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 25 -Headers $hdr; "
+               L"  $body = [string]$resp.Content; "
+               L"  $stCode = if ($resp.StatusCode) { $resp.StatusCode } else { 200 }; "
+               L"  Write-Output ('META:status=' + $stCode + ';len=' + $body.Length); "
+               L"  if ($body -match '<tr\\b') { "
+               L"    $rows = [regex]::Matches($body, '(?is)<tr[^>]*>(.*?)</tr>'); "
+               L"    foreach ($r in $rows) { "
+               L"      $cells = [regex]::Matches($r.Groups[1].Value, '(?is)<t[dh][^>]*>(.*?)</t[dh]>'); "
+               L"      if ($cells.Count -ge 2) { "
+               L"        $vals = foreach ($c in $cells) { "
+               L"          $txt = [regex]::Replace($c.Groups[1].Value, '(?is)<[^>]+>', ' '); "
+               L"          $txt = [System.Net.WebUtility]::HtmlDecode($txt) -replace '\\s+', ' '; "
+               L"          $txt.Trim() "
+               L"        }; "
+               L"        ($vals -join \"`t\") "
+               L"      } "
+               L"    } "
+               L"  } else { "
+               L"    $body "
+               L"  } "
+               L"} catch { "
+               L"  $detail = $_.Exception.Message; "
+               L"  if ($_.Exception.InnerException) { $detail += ' | Inner: ' + $_.Exception.InnerException.Message } "
+               L"  Write-Output ('ERR:' + $detail); exit 1 "
+               L"}";
+        S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
         S out;
-        bool ok = runPowerShellFileUtf8Bom(ps, 35000, out);
+        bool ok = runHiddenCapture(cmd, 35000, CP_UTF8, out);
 
         S metaInfo = L"нет метаданных";
         S errDetail;
@@ -973,7 +926,7 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
         res.summary = L"Источники ответили (" + to_wstring(res.fetchedUrls) + L"/" + to_wstring(res.totalUrls) +
                       L"), новых пар процессор/сокет не найдено. Лог: " + SOCKLOGFILE;
     } else {
-        res.summary = L"Ошибка обновления сокетов из сети. Подробности в лог-файле: " + SOCKLOGFILE;
+        res.summary = L"Ошибка обновления сокетов из сети. Подробности в лог-файле: " + S(SOCKLOGFILE);
     }
     appendSocketLog(L"Итог: " + clean(res.summary));
     appendSocketLog(L"=== Завершение обновления базы сокетов ===");
@@ -2207,7 +2160,7 @@ RunRes runScript(const S& cmdline, const S& dir, DWORD timeoutMs, bool console, 
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl{};
     jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof jl);
-    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, flags, nullptr,
+    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, inherit, flags, nullptr,
                              dir.empty() ? nullptr : dir.c_str(), &si, &pi);
     if (wr) CloseHandle(wr);
     if (ok) {
@@ -2934,7 +2887,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                           L"). Время работы не проверялось — ПК не пингуются.");
             }
         } else if (wasSilent) {
-            setStatus(L"Авто-ping (1:30): доступно " + to_wstring(on) + L", недоступно " + to_wstring(off) + L" [" + timeStr() + L"]");
+            setStatus(L"Авто-ping (1:30): доступно " + to_wstring(on) + L", недоступно " + to_wstring(off) + L" [" + nowStr() + L"]");
         } else {
             setStatus(L"Ping завершён. Доступно: " + to_wstring(on) + L", недоступно: " + to_wstring(off));
         }
@@ -3091,3 +3044,4 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     sqlite3_close(gdb);
     return 0;
 }
+```[cite: 1, 2]
