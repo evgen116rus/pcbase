@@ -48,7 +48,7 @@ static const int COLW[NF] = {170, 150, 120, 140, 110, 90, 100, 220, 110, 145, 20
 typedef vector<S> Pc;
 
 struct Config {
-    S reports = L"report", script = L"report.cmd";
+    S reports = L"report", script = L"report.cmd", adScript = L"ad_lookup.ps1";
     int winX = 0, winY = 0, winW = 0, winH = 0;
     bool winMax = false;
 } cfg;
@@ -87,6 +87,14 @@ S cleanNote(S s) {
         else r += s[i];
     }
     return trim(r);
+}
+S escapePsSingleQuote(const S& s) {
+    S r;
+    for (wchar_t c : s) {
+        if (c == L'\'') r += L"''";
+        else r += c;
+    }
+    return r;
 }
 string readFile(const fs::path& p) {
     ifstream f(p, ios::binary);
@@ -169,6 +177,7 @@ void loadCfg() {
         S k = lower(trim(l.substr(0, e))), v = trim(l.substr(e + 1));
         if (k == L"reports") cfg.reports = v;
         else if (k == L"script") cfg.script = v;
+        else if (k == L"adscript") cfg.adScript = v;
         else if (k == L"winx") cfg.winX = _wtoi(v.c_str());
         else if (k == L"winy") cfg.winY = _wtoi(v.c_str());
         else if (k == L"winw") cfg.winW = _wtoi(v.c_str());
@@ -177,7 +186,7 @@ void loadCfg() {
     }
 }
 void saveCfg() {
-    S t = L"reports=" + cfg.reports + L"\nscript=" + cfg.script + L"\n";
+    S t = L"reports=" + cfg.reports + L"\nscript=" + cfg.script + L"\nadscript=" + cfg.adScript + L"\n";
     t += L"winx=" + to_wstring(cfg.winX) + L"\nwiny=" + to_wstring(cfg.winY) + L"\n";
     t += L"winw=" + to_wstring(cfg.winW) + L"\nwinh=" + to_wstring(cfg.winH) + L"\n";
     t += L"winmax=" + S(cfg.winMax ? L"1" : L"0") + L"\n";
@@ -205,7 +214,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Athlon 64 X2 3800+", L"Socket 939", 2005}, {L"Athlon 64 X2 4200+", L"Socket 939", 2005},
     {L"Athlon 64 X2 4400+", L"Socket 939", 2005}, {L"Athlon 64 X2 4600+", L"Socket 939", 2005},
     {L"Athlon 64 X2 4800+", L"Socket 939", 2005},
-
     {L"Pentium 4 530", L"LGA775", 2004}, {L"Pentium 4 540", L"LGA775", 2004},
     {L"Pentium 4 630", L"LGA775", 2005}, {L"Pentium D 820", L"LGA775", 2005},
     {L"Pentium D 925", L"LGA775", 2006}, {L"Pentium D 945", L"LGA775", 2006},
@@ -247,7 +255,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Core i5-760", L"LGA1156", 2010}, {L"Core i7-860", L"LGA1156", 2009},
     {L"Core i7-870", L"LGA1156", 2009}, {L"Core i7-920", L"LGA1366", 2008},
     {L"Core i7-950", L"LGA1366", 2009}, {L"Core i7-960", L"LGA1366", 2009},
-
     {L"Celeron G440", L"LGA1155", 2011}, {L"Celeron G530", L"LGA1155", 2011},
     {L"Celeron G540", L"LGA1155", 2011}, {L"Celeron G550", L"LGA1155", 2012},
     {L"Celeron G1610", L"LGA1155", 2013}, {L"Celeron G1620", L"LGA1155", 2013},
@@ -278,7 +285,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"A6-5400K", L"FM2", 2012}, {L"A8-5600K", L"FM2", 2012}, {L"A10-5800K", L"FM2", 2012},
     {L"A8-6600K", L"FM2", 2013}, {L"A10-6800K", L"FM2", 2013}, {L"A8-7600", L"FM2+", 2014},
     {L"A10-7850K", L"FM2+", 2014}, {L"A10-7870K", L"FM2+", 2015},
-
     {L"Celeron G1820", L"LGA1150", 2014}, {L"Celeron G1840", L"LGA1150", 2014},
     {L"Celeron G1850", L"LGA1150", 2014},
     {L"Pentium G3220", L"LGA1150", 2013}, {L"Pentium G3240", L"LGA1150", 2014},
@@ -296,7 +302,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Core i5-4690K", L"LGA1150", 2014},
     {L"Core i7-4770", L"LGA1150", 2013}, {L"Core i7-4770K", L"LGA1150", 2013},
     {L"Core i7-4790", L"LGA1150", 2014}, {L"Core i7-4790K", L"LGA1150", 2014},
-
     {L"Celeron G3900", L"LGA1151", 2016}, {L"Celeron G3930", L"LGA1151", 2017},
     {L"Celeron G4900", L"LGA1151", 2018}, {L"Celeron G4930", L"LGA1151", 2019},
     {L"Pentium G4400", L"LGA1151", 2015}, {L"Pentium G4560", L"LGA1151", 2017},
@@ -323,7 +328,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Core i7-9700", L"LGA1151", 2019}, {L"Core i7-9700F", L"LGA1151", 2019},
     {L"Core i7-9700K", L"LGA1151", 2018}, {L"Core i7-9700KF", L"LGA1151", 2019},
     {L"Core i9-9900K", L"LGA1151", 2018}, {L"Core i9-9900KF", L"LGA1151", 2019},
-
     {L"Athlon 200GE", L"AM4", 2018}, {L"Athlon 3000G", L"AM4", 2019},
     {L"Ryzen 3 1200", L"AM4", 2017}, {L"Ryzen 3 1300X", L"AM4", 2017},
     {L"Ryzen 3 2200G", L"AM4", 2018}, {L"Ryzen 3 3100", L"AM4", 2020},
@@ -346,7 +350,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Ryzen 7 5800X3D", L"AM4", 2022},
     {L"Ryzen 9 3900X", L"AM4", 2019}, {L"Ryzen 9 3950X", L"AM4", 2019},
     {L"Ryzen 9 5900X", L"AM4", 2020}, {L"Ryzen 9 5950X", L"AM4", 2020},
-
     {L"Celeron G5900", L"LGA1200", 2020}, {L"Celeron G5905", L"LGA1200", 2020},
     {L"Celeron G5920", L"LGA1200", 2020}, {L"Celeron G5925", L"LGA1200", 2020},
     {L"Pentium Gold G6400", L"LGA1200", 2020}, {L"Pentium Gold G6405", L"LGA1200", 2021},
@@ -368,7 +371,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Core i7-11700K", L"LGA1200", 2021}, {L"Core i7-11700KF", L"LGA1200", 2021},
     {L"Core i9-11900", L"LGA1200", 2021}, {L"Core i9-11900K", L"LGA1200", 2021},
     {L"Core i9-11900KF", L"LGA1200", 2021},
-
     {L"Celeron G6900", L"LGA1700", 2022}, {L"Pentium Gold G7400", L"LGA1700", 2022},
     {L"Processor 300", L"LGA1700", 2024},
     {L"Core i3-12100", L"LGA1700", 2022}, {L"Core i3-12100F", L"LGA1700", 2022},
@@ -393,7 +395,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Core i9-13900K", L"LGA1700", 2022}, {L"Core i9-13900KF", L"LGA1700", 2022},
     {L"Core i9-14900", L"LGA1700", 2024}, {L"Core i9-14900K", L"LGA1700", 2023},
     {L"Core i9-14900KF", L"LGA1700", 2023},
-
     {L"Ryzen 5 7500F", L"AM5", 2023}, {L"Ryzen 5 7600", L"AM5", 2023},
     {L"Ryzen 5 7600X", L"AM5", 2022}, {L"Ryzen 5 8400F", L"AM5", 2024},
     {L"Ryzen 5 8500G", L"AM5", 2024}, {L"Ryzen 5 8600G", L"AM5", 2024},
@@ -408,7 +409,6 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Core Ultra 5 245K", L"LGA1851", 2024}, {L"Core Ultra 5 245KF", L"LGA1851", 2024},
     {L"Core Ultra 7 265K", L"LGA1851", 2024}, {L"Core Ultra 7 265KF", L"LGA1851", 2024},
     {L"Core Ultra 9 285K", L"LGA1851", 2024},
-
     {L"Core i3-1115G4", L"BGA", 2020}, {L"Core i5-1135G7", L"BGA", 2020},
     {L"Core i7-1165G7", L"BGA", 2020}, {L"Core i5-1235U", L"BGA", 2022},
     {L"Core i5-1240P", L"BGA", 2022}, {L"Core i7-1255U", L"BGA", 2022},
@@ -667,8 +667,13 @@ void migrateOldTsv() {
     if (saveDb()) fs::rename(OLD_TSV, fs::path(OLD_TSV).wstring() + L".bak", ec);
 }
 int findByName(const S& n) {
-    S ln = lower(n);
-    for (size_t i = 0; i < db.size(); i++) if (lower(db[i][F_NAME]) == ln) return (int)i;
+    S ln = lower(trim(n));
+    while (!ln.empty() && ln[0] == L'\\') ln.erase(0, 1);
+    for (size_t i = 0; i < db.size(); i++) {
+        S cur = lower(trim(db[i][F_NAME]));
+        while (!cur.empty() && cur[0] == L'\\') cur.erase(0, 1);
+        if (cur == ln) return (int)i;
+    }
     return -1;
 }
 void sortDbByName() {
@@ -958,12 +963,35 @@ Pc parseReport(const fs::path& path) {
     return r;
 }
 
+S extractPcNameFromReportStem(const S& stem) {
+    S s = trim(stem);
+    while (!s.empty() && s[0] == L'\\') s.erase(0, 1);
+    S ls = lower(s);
+    if (ls.rfind(L"report_", 0) == 0) s = s.substr(7);
+    else if (ls.rfind(L"report-", 0) == 0) s = s.substr(7);
+    while (!s.empty() && s[0] == L'\\') s.erase(0, 1);
+
+    // Если в имени файла после имени ПК идёт метка даты/времени вида _20261203 или _2026-12-03
+    size_t us = s.find(L'_');
+    if (us != S::npos) {
+        S tail = s.substr(us + 1);
+        int digits = 0;
+        for (wchar_t c : tail) if (iswdigit(c)) digits++;
+        if (digits >= 6) s = s.substr(0, us);
+    }
+    return trim(s);
+}
+
 int matchExistingPcForReport(const fs::path& filePath, const Pc& parsed) {
     S stem = filePath.stem().wstring();
-    auto parts = splitBy(stem, L'_');
-    S hintName = parts.size() >= 2 ? trim(parts[1]) : L"";
+    S hintName = extractPcNameFromReportStem(stem);
     if (!hintName.empty()) {
         int idx = findByName(hintName);
+        if (idx >= 0) return idx;
+    }
+    auto parts = splitBy(stem, L'_');
+    if (parts.size() >= 2 && !trim(parts[1]).empty()) {
+        int idx = findByName(parts[1]);
         if (idx >= 0) return idx;
     }
     S fn = lower(parsed[F_FILE]);
@@ -997,111 +1025,6 @@ S importReports() {
     saveDb();
     return L"Импорт: файлов " + to_wstring(files) + L", обновлено " + to_wstring(upd) +
            L", без ПК в базе " + to_wstring(skippedNoPc);
-}
-
-// ---------- импорт списка компьютеров из txt/csv ----------
-vector<vector<S>> parseCsv(const S& text, wchar_t delim) {
-    vector<vector<S>> rows; vector<S> row; S field; bool inq = false;
-    auto endRow = [&]() {
-        row.push_back(trim(field)); field.clear();
-        bool empty = true;
-        for (auto& x : row) if (!x.empty()) empty = false;
-        if (!empty) rows.push_back(row);
-        row.clear();
-    };
-    for (size_t i = 0; i < text.size(); i++) {
-        wchar_t c = text[i];
-        if (inq) {
-            if (c == L'"') { if (i + 1 < text.size() && text[i + 1] == L'"') { field += L'"'; i++; } else inq = false; }
-            else field += c;
-        }
-        else if (c == L'"' && trim(field).empty()) { inq = true; field.clear(); }
-        else if (c == delim) { row.push_back(trim(field)); field.clear(); }
-        else if (c == L'\r') {}
-        else if (c == L'\n') endRow();
-        else field += c;
-    }
-    if (!field.empty() || !row.empty()) endRow();
-    return rows;
-}
-int headerField(const S& h) {
-    S n = normKey(h);
-    auto is = [&](initializer_list<const wchar_t*> v) { for (auto x : v) if (n == x) return true; return false; };
-    auto pre = [&](initializer_list<const wchar_t*> v) { for (auto x : v) if (n.rfind(x, 0) == 0) return true; return false; };
-    if (is({L"имяпк", L"имякомпьютера", L"компьютер", L"пк", L"hostname", L"host", L"computername", L"computer",
-            L"name", L"сетевоеимя", L"имяхоста"})) return F_NAME;
-    if (is({L"времяработыпк", L"времяработы", L"аптайм", L"uptime"})) return F_UPTIME;
-    if (is({L"фио", L"фиосотрудника", L"сотрудник", L"пользователь", L"user", L"fio", L"fullname", L"ответственный",
-            L"имяпользователя"})) return F_FIO;
-    if (pre({L"подразделение", L"отдел", L"department", L"dept", L"цех"})) return F_DEPT;
-    if (pre({L"должность", L"position"})) return F_POS;
-    if (pre({L"местоположение", L"кабинет", L"location", L"комната", L"расположение"})) return F_LOC;
-    if (pre({L"телефон", L"тел", L"phone"})) return F_PHONE;
-    if (pre({L"инв", L"inv"})) return F_INV;
-    if (is({L"ip", L"ipадрес", L"ipaddress", L"адрес", L"address"})) return F_IP;
-    if (pre({L"серийный", L"serial"})) return F_SERIAL;
-    if (pre({L"примечание", L"комментарий", L"заметка", L"note", L"comment"})) return F_NOTE;
-    return -1;
-}
-struct ListImport { int added = 0, updated = 0, skipped = 0; bool header = false; vector<S> newNames; };
-ListImport importListFile(const fs::path& path) {
-    ListImport res;
-    S text = decode(readFile(path));
-    S first;
-    { wistringstream ss(text); S l; while (getline(ss, l)) { if (!trim(l).empty()) { first = l; break; } } }
-    wchar_t delim = L';';
-    size_t best = 0;
-    for (wchar_t d : {L';', L'\t', L',', L'|'}) {
-        size_t n = (size_t)count(first.begin(), first.end(), d);
-        if (n > best) { best = n; delim = d; }
-    }
-    auto rows = parseCsv(text, delim);
-    if (rows.empty()) return res;
-    vector<int> map;
-    size_t start = 0;
-    {
-        vector<int> m; bool hasName = false;
-        for (auto& c : rows[0]) { int f = headerField(c); m.push_back(f); if (f == F_NAME) hasName = true; }
-        if (hasName) { map = m; start = 1; res.header = true; }
-    }
-    if (!res.header) map = rows[0].size() >= 2 ? vector<int>{F_NAME, F_FIO, F_DEPT, F_IP, F_INV} : vector<int>{F_NAME};
-    for (size_t i = start; i < rows.size(); i++) {
-        Pc p(NF);
-        for (size_t c = 0; c < rows[i].size() && c < map.size(); c++)
-            if (map[c] >= 0 && !rows[i][c].empty()) p[map[c]] = (map[c] == F_NOTE) ? cleanNote(rows[i][c]) : clean(rows[i][c]);
-        S name = p[F_NAME];
-        if (name.empty() || name[0] == L'#') { res.skipped++; continue; }
-        int idx = findByName(name);
-        if (idx < 0) { db.push_back(p); res.added++; res.newNames.push_back(name); continue; }
-        bool changed = false;
-        for (int f = 0; f < NF; f++)
-            if (f != F_NAME && !p[f].empty() && db[idx][f] != p[f]) { db[idx][f] = p[f]; changed = true; }
-        if (changed) res.updated++; else res.skipped++;
-    }
-    sortDbByName();
-    saveDb();
-    return res;
-}
-
-// ---------- ping (ICMP, без консольных окон) ----------
-bool pingHost(const S& hostIn) {
-    S host = trim(hostIn);
-    size_t sp = host.find_first_of(L" ,;");
-    if (sp != S::npos) host = host.substr(0, sp);
-    if (host.empty()) return false;
-    ADDRINFOW hints{}, *res = nullptr;
-    hints.ai_family = AF_INET;
-    if (GetAddrInfoW(host.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
-    IPAddr ip = ((sockaddr_in*)res->ai_addr)->sin_addr.S_un.S_addr;
-    FreeAddrInfoW(res);
-    HANDLE h = IcmpCreateFile();
-    if (h == INVALID_HANDLE_VALUE) return false;
-    char data[32] = "pcbase";
-    BYTE rep[512];
-    DWORD n = IcmpSendEcho(h, ip, data, sizeof data, nullptr, rep, sizeof rep, 1000);
-    bool ok = n > 0 && ((ICMP_ECHO_REPLY*)rep)->Status == IP_SUCCESS;
-    IcmpCloseHandle(h);
-    return ok;
 }
 
 // ---------- скрытый запуск консольной утилиты и захват вывода ----------
@@ -1170,6 +1093,302 @@ bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText)
     return ok && exitCode == 0;
 }
 
+// ---------- интеграция со скриптом AD (ad_lookup.ps1) ----------
+fs::path resolveAdScriptPath() {
+    fs::path p(cfg.adScript.empty() ? L"ad_lookup.ps1" : cfg.adScript);
+    if (p.is_absolute()) return p;
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(0, exe, MAX_PATH);
+    return fs::path(exe).parent_path() / p;
+}
+
+map<S, S> parseAdKeyValueOutput(const S& raw, const wchar_t* endMarker) {
+    map<S, S> kv;
+    wistringstream ss(raw);
+    S line;
+    while (getline(ss, line)) {
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        if (line == endMarker) break;
+        size_t eq = line.find(L'=');
+        if (eq == S::npos) continue;
+        S k = trim(line.substr(0, eq));
+        S v = trim(line.substr(eq + 1));
+        if (!k.empty() && !v.empty()) kv[k] = v;
+    }
+    return kv;
+}
+
+void enrichPcFromAd(Pc& p, S& statusNote) {
+    fs::path scriptPath = resolveAdScriptPath();
+    error_code ec;
+    if (!fs::exists(scriptPath, ec)) {
+        statusNote = L" (скрипт AD не найден: " + scriptPath.filename().wstring() + L")";
+        return;
+    }
+    S cleanComp = trim(p[F_NAME]);
+    while (!cleanComp.empty() && cleanComp[0] == L'\\') cleanComp.erase(0, 1);
+    if (cleanComp.empty()) return;
+
+    // 1. Поиск компьютера в AD с добавлением "\\" в начало
+    S compQuery = L"\\\\" + cleanComp;
+    S psComp = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
+               escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode Computer -Query '" +
+               escapePsSingleQuote(compQuery) + L"' -AsKeyValue";
+    S cmdComp = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psComp + L"\"";
+    S outComp;
+    if (!runHiddenCapture(cmdComp, 25000, CP_UTF8, outComp)) {
+        statusNote = L" (ошибка вызова скрипта AD при поиске ПК)";
+        return;
+    }
+    map<S, S> compKv = parseAdKeyValueOutput(outComp, L"---COMP_END---");
+    if (compKv.empty()) {
+        statusNote = L" (ПК не найден в AD)";
+        return;
+    }
+    if (p[F_IP].empty() && compKv.count(L"IPv4 адрес")) p[F_IP] = compKv[L"IPv4 адрес"];
+    if (p[F_OS].empty() && compKv.count(L"ОС")) p[F_OS] = compKv[L"ОС"];
+
+    // 2. Берём имя пользователя из выдачи поиска компьютера и ищем пользователя в AD
+    S userName = compKv.count(L"Имя пользователя") ? trim(compKv[L"Имя пользователя"]) : L"";
+    if (userName.empty()) {
+        statusNote = L" (в AD у ПК не указано «Имя пользователя»)";
+        return;
+    }
+
+    S psUser = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
+               escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode User -Query '" +
+               escapePsSingleQuote(userName) + L"' -AsKeyValue";
+    S cmdUser = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psUser + L"\"";
+    S outUser;
+    if (!runHiddenCapture(cmdUser, 25000, CP_UTF8, outUser)) {
+        statusNote = L" (ошибка вызова скрипта AD при поиске пользователя «" + userName + L"»)";
+        return;
+    }
+    map<S, S> userKv = parseAdKeyValueOutput(outUser, L"---USER_END---");
+    if (userKv.empty()) {
+        statusNote = L" (пользователь «" + userName + L"» не найден в AD)";
+        return;
+    }
+
+    // 3. Распределение полей по столбцам в базе:
+    // "фио"="Ф.И.О.", "код подр.", "организация"="Подразделение, код",
+    // "должность"="Должность", "телефон"="Телефон", "расположение"="Местоположение"
+    if (userKv.count(L"ФИО")) p[F_FIO] = userKv[L"ФИО"];
+    if (userKv.count(L"Должность")) p[F_POS] = userKv[L"Должность"];
+    if (userKv.count(L"Телефон")) p[F_PHONE] = userKv[L"Телефон"];
+    if (userKv.count(L"Расположение")) p[F_LOC] = userKv[L"Расположение"];
+
+    S divCode = userKv.count(L"Код подр.") ? trim(userKv[L"Код подр."]) : L"";
+    S orgName = userKv.count(L"Организация") ? trim(userKv[L"Организация"]) : L"";
+    if (!divCode.empty() && !orgName.empty()) p[F_DEPT] = divCode + L", " + orgName;
+    else if (!divCode.empty()) p[F_DEPT] = divCode;
+    else if (!orgName.empty()) p[F_DEPT] = orgName;
+
+    statusNote = L" (данные AD заполнены по пользователю: " + userName + L")";
+}
+
+// ---------- импорт / экспорт списка компьютеров (txt, csv, xls, xlsx) ----------
+vector<vector<S>> parseCsv(const S& text, wchar_t delim) {
+    vector<vector<S>> rows; vector<S> row; S field; bool inq = false;
+    auto endRow = [&]() {
+        row.push_back(trim(field)); field.clear();
+        bool empty = true;
+        for (auto& x : row) if (!x.empty()) empty = false;
+        if (!empty) rows.push_back(row);
+        row.clear();
+    };
+    for (size_t i = 0; i < text.size(); i++) {
+        wchar_t c = text[i];
+        if (inq) {
+            if (c == L'"') { if (i + 1 < text.size() && text[i + 1] == L'"') { field += L'"'; i++; } else inq = false; }
+            else field += c;
+        }
+        else if (c == L'"' && trim(field).empty()) { inq = true; field.clear(); }
+        else if (c == delim) { row.push_back(trim(field)); field.clear(); }
+        else if (c == L'\r') {}
+        else if (c == L'\n') endRow();
+        else field += c;
+    }
+    if (!field.empty() || !row.empty()) endRow();
+    return rows;
+}
+int headerField(const S& h) {
+    S n = normKey(h);
+    auto is = [&](initializer_list<const wchar_t*> v) { for (auto x : v) if (n == x) return true; return false; };
+    auto pre = [&](initializer_list<const wchar_t*> v) { for (auto x : v) if (n.rfind(x, 0) == 0) return true; return false; };
+    if (is({L"имяпк", L"имякомпьютера", L"компьютер", L"пк", L"hostname", L"host", L"computername", L"computer",
+            L"name", L"сетевоеимя", L"имяхоста"})) return F_NAME;
+    if (is({L"времяработыпк", L"времяработы", L"аптайм", L"uptime"})) return F_UPTIME;
+    if (is({L"фио", L"фиосотрудника", L"сотрудник", L"пользователь", L"user", L"fio", L"fullname", L"ответственный",
+            L"имяпользователя"})) return F_FIO;
+    if (pre({L"подразделение", L"отдел", L"department", L"dept", L"цех"})) return F_DEPT;
+    if (pre({L"должность", L"position"})) return F_POS;
+    if (pre({L"местоположение", L"кабинет", L"location", L"комната", L"расположение"})) return F_LOC;
+    if (pre({L"телефон", L"тел", L"phone"})) return F_PHONE;
+    if (pre({L"инв", L"inv"})) return F_INV;
+    if (is({L"ip", L"ipадрес", L"ipaddress", L"адрес", L"address"})) return F_IP;
+    if (pre({L"серийный", L"serial"})) return F_SERIAL;
+    if (pre({L"примечание", L"комментарий", L"заметка", L"note", L"comment"})) return F_NOTE;
+    return -1;
+}
+struct ListImport { int added = 0, updated = 0, skipped = 0; bool header = false; vector<S> newNames; S err; };
+
+bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& errMsg) {
+    wchar_t tmpDir[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, tmpDir)) { errMsg = L"Не удалось получить временную папку."; return false; }
+    outCsvPath = fs::path(tmpDir) / (L"pcbase_imp_" + to_wstring(GetTickCount()) + L".csv");
+
+    S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+           L"$src='" + escapePsSingleQuote(fs::absolute(excelPath).wstring()) + L"'; "
+           L"$dst='" + escapePsSingleQuote(outCsvPath.wstring()) + L"'; "
+           L"$xl=$null; $wb=$null; "
+           L"try { "
+           L"  $xl=New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; "
+           L"  $wb=$xl.Workbooks.Open($src, $null, $true); "
+           L"  $wb.SaveAs($dst, 6); "
+           L"  $wb.Close($false); $xl.Quit(); "
+           L"  exit 0 "
+           L"} catch { "
+           L"  if ($wb) { try { $wb.Close($false) } catch {} } "
+           L"  if ($xl) { try { $xl.Quit() } catch {} } "
+           L"  Write-Output $_.Exception.Message; exit 1 "
+           L"}";
+    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
+    S out;
+    bool ok = runHiddenCapture(cmd, 60000, CP_UTF8, out);
+    error_code ec;
+    if (!ok || !fs::exists(outCsvPath, ec)) {
+        errMsg = L"Не удалось прочитать файл Excel (убедитесь, что установлен Microsoft Excel): " + clean(out);
+        return false;
+    }
+    return true;
+}
+
+bool exportToExcelFile(const fs::path& destPath, S& errMsg) {
+    wchar_t tmpDir[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, tmpDir)) { errMsg = L"Не удалось получить временную папку."; return false; }
+    fs::path tmpCsv = fs::path(tmpDir) / (L"pcbase_exp_" + to_wstring(GetTickCount()) + L".csv");
+
+    S t;
+    for (int c = 0; c < NF; c++) t += (c ? L";" : L"") + S(LBL[c]);
+    t += L"\r\n";
+    for (auto& p : db) {
+        for (int c = 0; c < NF; c++) {
+            S q;
+            for (wchar_t ch : p[c]) { if (ch == L'"') q += L'"'; q += ch; }
+            t += (c ? L";\"" : L"\"") + q + L"\"";
+        }
+        t += L"\r\n";
+    }
+    {
+        ofstream f(tmpCsv, ios::binary);
+        f << "\xEF\xBB\xBF" << toUtf8(t);
+    }
+
+    S ext = lower(destPath.extension().wstring());
+    int fmt = (ext == L".xls") ? 56 : 51; // xlExcel8 (56) для .xls, xlOpenXMLWorkbook (51) для .xlsx
+
+    S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+           L"$csv='" + escapePsSingleQuote(fs::absolute(tmpCsv).wstring()) + L"'; "
+           L"$dst='" + escapePsSingleQuote(fs::absolute(destPath).wstring()) + L"'; "
+           L"$fmt=" + to_wstring(fmt) + L"; "
+           L"$xl=$null; $wb=$null; "
+           L"try { "
+           L"  $xl=New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; "
+           L"  $wb=$xl.Workbooks.OpenText($csv, 65001, 1, 1, $false, $false, $false, $false, $true, $false, $false); "
+           L"  if ($wb.Sheets.Count -gt 1) { $wb=$xl.Workbooks.Add(); $srcWb=$xl.Workbooks.Open($csv, 65001, 1, 1, $false, $false, $false, $false, $true, $false, $false); $srcWb.Sheets.Item(1).Copy($wb.Sheets.Item(1)); $srcWb.Close($false); } "
+           L"  $wb.SaveAs($dst, $fmt); "
+           L"  $wb.Close($false); $xl.Quit(); "
+           L"  exit 0 "
+           L"} catch { "
+           L"  if ($wb) { try { $wb.Close($false) } catch {} } "
+           L"  if ($xl) { try { $xl.Quit() } catch {} } "
+           L"  Write-Output $_.Exception.Message; exit 1 "
+           L"}";
+    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
+    S out;
+    bool ok = runHiddenCapture(cmd, 60000, CP_UTF8, out);
+    error_code ec;
+    fs::remove(tmpCsv, ec);
+    if (!ok || !fs::exists(destPath, ec)) {
+        errMsg = L"Не удалось сохранить файл Excel (убедитесь, что установлен Microsoft Excel): " + clean(out);
+        return false;
+    }
+    return true;
+}
+
+ListImport importListFile(const fs::path& path) {
+    ListImport res;
+    fs::path sourcePath = path;
+    fs::path tempCsv;
+    S ext = lower(path.extension().wstring());
+    if (ext == L".xls" || ext == L".xlsx") {
+        if (!convertExcelToTempCsv(path, tempCsv, res.err)) return res;
+        sourcePath = tempCsv;
+    }
+
+    S text = decode(readFile(sourcePath));
+    error_code ec;
+    if (!tempCsv.empty()) fs::remove(tempCsv, ec);
+
+    S first;
+    { wistringstream ss(text); S l; while (getline(ss, l)) { if (!trim(l).empty()) { first = l; break; } } }
+    wchar_t delim = L';';
+    size_t best = 0;
+    for (wchar_t d : {L';', L'\t', L',', L'|'}) {
+        size_t n = (size_t)count(first.begin(), first.end(), d);
+        if (n > best) { best = n; delim = d; }
+    }
+    auto rows = parseCsv(text, delim);
+    if (rows.empty()) return res;
+    vector<int> map;
+    size_t start = 0;
+    {
+        vector<int> m; bool hasName = false;
+        for (auto& c : rows[0]) { int f = headerField(c); m.push_back(f); if (f == F_NAME) hasName = true; }
+        if (hasName) { map = m; start = 1; res.header = true; }
+    }
+    if (!res.header) map = rows[0].size() >= 2 ? vector<int>{F_NAME, F_FIO, F_DEPT, F_IP, F_INV} : vector<int>{F_NAME};
+    for (size_t i = start; i < rows.size(); i++) {
+        Pc p(NF);
+        for (size_t c = 0; c < rows[i].size() && c < map.size(); c++)
+            if (map[c] >= 0 && !rows[i][c].empty()) p[map[c]] = (map[c] == F_NOTE) ? cleanNote(rows[i][c]) : clean(rows[i][c]);
+        S name = p[F_NAME];
+        if (name.empty() || name[0] == L'#') { res.skipped++; continue; }
+        int idx = findByName(name);
+        if (idx < 0) { db.push_back(p); res.added++; res.newNames.push_back(name); continue; }
+        bool changed = false;
+        for (int f = 0; f < NF; f++)
+            if (f != F_NAME && !p[f].empty() && db[idx][f] != p[f]) { db[idx][f] = p[f]; changed = true; }
+        if (changed) res.updated++; else res.skipped++;
+    }
+    sortDbByName();
+    saveDb();
+    return res;
+}
+
+// ---------- ping (ICMP, без консольных окон) ----------
+bool pingHost(const S& hostIn) {
+    S host = trim(hostIn);
+    while (!host.empty() && host[0] == L'\\') host.erase(0, 1);
+    size_t sp = host.find_first_of(L" ,;");
+    if (sp != S::npos) host = host.substr(0, sp);
+    if (host.empty()) return false;
+    ADDRINFOW hints{}, *res = nullptr;
+    hints.ai_family = AF_INET;
+    if (GetAddrInfoW(host.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
+    IPAddr ip = ((sockaddr_in*)res->ai_addr)->sin_addr.S_un.S_addr;
+    FreeAddrInfoW(res);
+    HANDLE h = IcmpCreateFile();
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char data[32] = "pcbase";
+    BYTE rep[512];
+    DWORD n = IcmpSendEcho(h, ip, data, sizeof data, nullptr, rep, sizeof rep, 1000);
+    bool ok = n > 0 && ((ICMP_ECHO_REPLY*)rep)->Status == IP_SUCCESS;
+    IcmpCloseHandle(h);
+    return ok;
+}
+
 S formatUptimeSeconds(long long totalSec) {
     if (totalSec < 0) totalSec = 0;
     long long days = totalSec / 86400;
@@ -1214,10 +1433,11 @@ bool parseBootDateTime(const S& s, tm& outTm) {
 
 S queryPcUptime(const S& pcName) {
     S host = trim(pcName);
+    while (!host.empty() && host[0] == L'\\') host.erase(0, 1);
     if (!validHost(host)) return L"ошибка: неверное имя";
 
     S psScript = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                 L"$remotePC='" + host + L"'; "
+                 L"$remotePC='" + escapePsSingleQuote(host) + L"'; "
                  L"$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem -ComputerName $remotePC -ErrorAction Stop).LastBootupTime; "
                  L"'{0} дн. {1:D2}:{2:D2}:{3:D2}' -f $u.Days,$u.Hours,$u.Minutes,$u.Seconds";
     S psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psScript + L"\"";
@@ -1264,7 +1484,6 @@ const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
 const int ID_LOGSTOP = 301, ID_LOGCLOSE = 302, ID_LOGCLEAR = 303, ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
           ID_COPY_ROW = 403, ID_COPY_CELL = 404, ID_OPEN_REPORT = 405;
 
-// 9 полей ручного ввода: 0..6 - обычные однострочные, 7 - большое многострочное «Примечание», 8 - «Имя ПК»
 static const int EDF[9] = {F_DEPT, F_FIO, F_POS, F_LOC, F_PHONE, F_INV, F_SERIAL, F_NOTE, F_NAME};
 static const wchar_t* EDL[9] = {L"Подразделение, код:", L"Ф.И.О.:", L"Должность:", L"Местоположение:",
                                 L"Телефон:", L"Инвентарный №:", L"Серийный №:", L"Примечание:", L"Имя ПК:"};
@@ -1276,6 +1495,7 @@ HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
 int sortCol = 0;
 vector<int> view;
+S pinnedTopName;
 int lastCol = 0;
 bool chainUptimeAfterPing = false;
 vector<S> pendingUptimeNames;
@@ -1362,6 +1582,22 @@ void refreshList() {
         S x = lower(db[a][f]), y = lower(db[b][f]);
         return sortAsc ? x < y : y < x;
     });
+
+    if (!pinnedTopName.empty()) {
+        int pinIdx = findByName(pinnedTopName);
+        if (pinIdx >= 0) {
+            auto it = find(view.begin(), view.end(), pinIdx);
+            if (it != view.end()) {
+                view.erase(it);
+                view.insert(view.begin(), pinIdx);
+            } else {
+                pinnedTopName.clear();
+            }
+        } else {
+            pinnedTopName.clear();
+        }
+    }
+
     inRefresh = true;
     SendMessageW(hList, WM_SETREDRAW, FALSE, 0);
     ListView_DeleteAllItems(hList);
@@ -1413,8 +1649,8 @@ void layout(int w, int h) {
     MoveWindow(btnPingSel, 455, 76, 125, 28, TRUE);
     MoveWindow(btnPingAll, 585, 76, 95, 28, TRUE);
     MoveWindow(btnUptimeSel, 685, 76, 135, 28, TRUE);
-    MoveWindow(btnImportFile, 825, 76, 180, 28, TRUE);
-    MoveWindow(btnExport, 1010, 76, 100, 28, TRUE);
+    MoveWindow(btnImportFile, 825, 76, 195, 28, TRUE);
+    MoveWindow(btnExport, 1025, 76, 115, 28, TRUE);
     MoveWindow(lblSearch, m, 114, 48, 20, TRUE);
     MoveWindow(hSearch, 60, 110, 300, 24, TRUE);
     MoveWindow(chkConsole, 375, 112, 175, 22, TRUE);
@@ -1427,13 +1663,11 @@ void layout(int w, int h) {
     int py = listY + listH + 6;
     MoveWindow(grpEdit, m, py, 780, panelH, TRUE);
 
-    // Левая колонка: индексы 0..3 (4 поля по 28 px)
     for (int i = 0; i < 4; i++) {
         int y = py + 22 + i * 28;
         MoveWindow(lblEd[i], 20, y + 3, 145, 20, TRUE);
         MoveWindow(hEd[i], 168, y, 205, 24, TRUE);
     }
-    // Правая колонка: индексы 4..6 (3 поля) + большое поле «Примечание» (индекс 7) + «Имя ПК» (индекс 8)
     for (int i = 4; i < 7; i++) {
         int row = i - 4;
         int y = py + 22 + row * 28;
@@ -1442,7 +1676,7 @@ void layout(int w, int h) {
     }
     int noteY = py + 22 + 3 * 28;
     MoveWindow(lblEd[7], 388, noteY + 3, 112, 20, TRUE);
-    MoveWindow(hEd[7], 504, noteY, 260, 56, TRUE); // увеличенное многострочное поле «Примечание»
+    MoveWindow(hEd[7], 504, noteY, 260, 56, TRUE);
 
     int nameY = py + 158;
     MoveWindow(lblEd[8], 388, nameY + 3, 75, 20, TRUE);
@@ -1875,25 +2109,36 @@ bool askComputerName(S& out) {
 void doAdd() {
     S n;
     if (!askComputerName(n) || n.empty()) return;
+    while (!n.empty() && n[0] == L'\\') n.erase(0, 1);
+    if (n.empty()) return;
+
     int ex = findByName(n);
     if (ex >= 0) {
+        pinnedTopName = db[ex][F_NAME];
         SetWindowTextW(hSearch, L"");
         refreshList();
         selectByName(db[ex][F_NAME]);
         info(L"Компьютер «" + db[ex][F_NAME] + L"» уже есть в базе.");
         return;
     }
+
     Pc p(NF);
     p[F_NAME] = n;
+    S adNote;
+    setStatus(L"Добавлен: " + n + L". Запрос данных из AD...");
+    enrichPcFromAd(p, adNote);
+
     db.push_back(p);
     sortDbByName();
     saveDb();
+    pinnedTopName = n;
+
     SetWindowTextW(hSearch, L"");
     refreshList();
     SetFocus(hEd[1]);
     selectByName(n);
-    setStatus(L"Добавлен: " + n + L". Проверяется ping и время работы...");
-    startPingWithOptions({n}, {L""}, true);
+    setStatus(L"Добавлен: " + n + adNote + L". Проверяется ping и время работы...");
+    startPingWithOptions({n}, {p[F_IP]}, true);
 }
 bool setClipboard(const S& t) {
     if (!OpenClipboard(hMain)) return false;
@@ -2002,11 +2247,12 @@ void doImportFile() {
     wchar_t fn[MAX_PATH] = L"";
     OPENFILENAMEW o{};
     o.lStructSize = sizeof o; o.hwndOwner = hMain;
-    o.lpstrFilter = L"Списки компьютеров (*.txt;*.csv)\0*.txt;*.csv\0Все файлы\0*.*\0";
+    o.lpstrFilter = L"Excel и списки ПК (*.xlsx;*.xls;*.csv;*.txt)\0*.xlsx;*.xls;*.csv;*.txt\0Excel (*.xlsx;*.xls)\0*.xlsx;*.xls\0CSV и TXT (*.csv;*.txt)\0*.csv;*.txt\0Все файлы\0*.*\0";
     o.lpstrFile = fn; o.nMaxFile = MAX_PATH;
     o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&o)) return;
     ListImport r = importListFile(fn);
+    if (!r.err.empty()) { info(r.err); return; }
     SetWindowTextW(hSearch, L"");
     refreshList();
     S msg = L"Из файла: добавлено " + to_wstring(r.added) + L", обновлено " + to_wstring(r.updated) +
@@ -2034,14 +2280,24 @@ void doDel() {
     setStatus(L"Удалено записей: " + to_wstring(names.size()));
 }
 void doExport() {
-    wchar_t fn[MAX_PATH] = L"pcbase.csv";
+    wchar_t fn[MAX_PATH] = L"pcbase.xlsx";
     OPENFILENAMEW o{};
     o.lStructSize = sizeof o; o.hwndOwner = hMain;
-    o.lpstrFilter = L"CSV (*.csv)\0*.csv\0";
+    o.lpstrFilter = L"Excel (*.xlsx)\0*.xlsx\0Excel 97-2003 (*.xls)\0*.xls\0CSV (*.csv)\0*.csv\0";
     o.lpstrFile = fn; o.nMaxFile = MAX_PATH;
-    o.lpstrDefExt = L"csv";
+    o.lpstrDefExt = L"xlsx";
     o.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&o)) return;
+
+    fs::path dest(fn);
+    S ext = lower(dest.extension().wstring());
+    if (ext == L".xlsx" || ext == L".xls") {
+        S err;
+        if (!exportToExcelFile(dest, err)) { info(err); return; }
+        setStatus(L"Экспорт в Excel сохранён: " + S(fn));
+        return;
+    }
+
     S t;
     for (int c = 0; c < NF; c++) t += (c ? L";" : L"") + S(LBL[c]);
     t += L"\r\n";
@@ -2053,7 +2309,7 @@ void doExport() {
         }
         t += L"\r\n";
     }
-    ofstream f{fs::path(fn), ios::binary};
+    ofstream f{dest, ios::binary};
     f << "\xEF\xBB\xBF" << toUtf8(t);
     setStatus(L"Экспорт сохранён: " + S(fn));
 }
@@ -2080,8 +2336,8 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         btnPingSel = mkBtn(L"Ping выбранных", ID_PING_SEL);
         btnPingAll = mkBtn(L"Ping всех", ID_PING_ALL);
         btnUptimeSel = mkBtn(L"Время работы ПК", ID_UPTIME_SEL);
-        btnExport = mkBtn(L"Экспорт CSV", ID_EXPORT);
-        btnImportFile = mkBtn(L"Импорт списка (txt/csv)...", ID_IMPORT_FILE);
+        btnExport = mkBtn(L"Экспорт...", ID_EXPORT);
+        btnImportFile = mkBtn(L"Импорт (xlsx/xls/csv/txt)...", ID_IMPORT_FILE);
         chkConsole = mk(L"BUTTON", L"Репорт в окне консоли", BS_AUTOCHECKBOX | WS_TABSTOP, ID_CONSOLE);
         lblSearch = mkLbl(L"Поиск:");
         hSearch = mkEdit(ID_SEARCH);
@@ -2165,7 +2421,6 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             if (f == hList) { if (!selectedRows().empty()) SetFocus(hEd[1]); }
             else if (f == hSearch) SetFocus(hList);
             else if (f == hEd[7]) {
-                // В многострочном поле «Примечание»: Ctrl+Enter сохраняет, обычный Enter переносит строку
                 if (GetKeyState(VK_CONTROL) < 0) doSave();
             } else {
                 for (int i = 0; i < 9; i++) if (i != 7 && f == hEd[i]) { doSave(); break; }
@@ -2203,6 +2458,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             else if (vk == VK_INSERT) PostMessageW(hw, WM_COMMAND, MAKEWPARAM(ID_ADD, 0), 0);
             else if (vk == VK_RETURN && !selectedRows().empty()) SetFocus(hEd[1]);
         } else if (nm->code == LVN_COLUMNCLICK) {
+            pinnedTopName.clear();
             int c = ((NMLISTVIEW*)lp)->iSubItem;
             if (c == sortCol) sortAsc = !sortAsc; else { sortCol = c; sortAsc = true; }
             refreshList();
