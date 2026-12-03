@@ -229,7 +229,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"LGA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -1560,6 +1560,12 @@ vector<int> selectedRows() {
     while ((r = ListView_GetNextItem(hList, r, LVNI_SELECTED)) >= 0) v.push_back(r);
     return v;
 }
+vector<int> selectedDb() {
+    vector<int> v;
+    for (int r : selectedRows())
+        if (r >= 0 && r < (int)view.size() && view[r] >= 0 && view[r] < (int)db.size()) v.push_back(view[r]);
+    return v;
+}
 void onSelect() {
     auto sel = selectedRows();
     if (sel.empty()) {
@@ -2180,12 +2186,6 @@ bool setClipboard(const S& t) {
     SetClipboardData(CF_UNICODETEXT, g);
     CloseClipboard();
     return true;
-}
-vector<int> selectedDb() {
-    vector<int> v;
-    for (int r : selectedRows())
-        if (r >= 0 && r < (int)view.size() && view[r] >= 0 && view[r] < (int)db.size()) v.push_back(view[r]);
-    return v;
 }
 bool hitCell(POINT screenPt, int& row, int& col) {
     LVHITTESTINFO ht{};
