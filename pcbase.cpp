@@ -73,7 +73,7 @@ vector<pair<S, S>> gSocketList;
 
 enum { ID_TIMER_PERIODIC_PING = 901 };
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
-           WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5, WM_STATUS = WM_APP + 6,
+           WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_STATUS = WM_APP + 6,
            WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9;
 
 // ---------- утилиты ----------
@@ -102,6 +102,23 @@ S escapePsSingleQuote(const S& s) {
         else r += c;
     }
     return r;
+}
+S encodePowerShellBase64(const S& ps) {
+    static const wchar_t* tbl = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const auto* bytes = reinterpret_cast<const unsigned char*>(ps.data());
+    size_t len = ps.size() * sizeof(wchar_t);
+    S out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned int v = (unsigned int)bytes[i] << 16;
+        if (i + 1 < len) v |= (unsigned int)bytes[i + 1] << 8;
+        if (i + 2 < len) v |= (unsigned int)bytes[i + 2];
+        out += tbl[(v >> 18) & 0x3F];
+        out += tbl[(v >> 12) & 0x3F];
+        out += (i + 1 < len) ? tbl[(v >> 6) & 0x3F] : L'=';
+        out += (i + 2 < len) ? tbl[v & 0x3F] : L'=';
+    }
+    return out;
 }
 string readFile(const fs::path& p) {
     ifstream f(p, ios::binary);
@@ -623,7 +640,7 @@ bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText)
     return ok && exitCode == 0;
 }
 
-// ---------- обновление sockets.sqlite3 через интернет + подробный лог ----------
+// ---------- обновление sockets.sqlite3 через интернет + текстовый лог ----------
 struct SocketWebUpdateResult {
     int fetchedUrls = 0;
     int totalUrls = 0;
@@ -631,6 +648,14 @@ struct SocketWebUpdateResult {
     S logPath;
     S summary;
 };
+
+static S sanitizeUrlLine(const S& raw) {
+    S s = trim(raw);
+    size_t bad = s.find(L"](");
+    if (bad != S::npos) s = s.substr(0, bad);
+    while (!s.empty() && (s.back() == L')' || s.back() == L']' || s.back() == L'>')) s.pop_back();
+    return trim(s);
+}
 
 static vector<S> getSocketSourceUrls(bool& hasCustomFile, size_t& customCount) {
     vector<S> urls;
@@ -642,7 +667,7 @@ static vector<S> getSocketSourceUrls(bool& hasCustomFile, size_t& customCount) {
         wistringstream ss(decode(readFile(SOCKURLS)));
         S line;
         while (getline(ss, line)) {
-            line = trim(line);
+            line = sanitizeUrlLine(line);
             if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
             if (lower(line).rfind(L"http://", 0) == 0 || lower(line).rfind(L"https://", 0) == 0) {
                 urls.push_back(line);
@@ -819,7 +844,7 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
                L"  if ($_.Exception.InnerException) { $detail += ' | Inner: ' + $_.Exception.InnerException.Message } "
                L"  Write-Output ('ERR:' + $detail); exit 1 "
                L"}";
-        S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
+        S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
         S out;
         bool ok = runHiddenCapture(cmd, 35000, CP_UTF8, out);
 
@@ -895,17 +920,13 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
     appendSocketLog(L"Актуальный размер кеша сокетов в памяти: " + to_wstring(gSocketList.size()));
 
     if (res.upserted > 0) {
-        res.summary = L"База сокетов обновлена из сети: обработано записей " + to_wstring(res.upserted) +
-                      L" (источников ответило: " + to_wstring(res.fetchedUrls) + L" из " + to_wstring(res.totalUrls) + L")\n" +
-                      L"Подробный лог: " + res.logPath;
+        res.summary = L"База сокетов обновлена: обработано " + to_wstring(res.upserted) +
+                      L" (источников: " + to_wstring(res.fetchedUrls) + L"/" + to_wstring(res.totalUrls) + L"). Лог: " + SOCKLOGFILE;
     } else if (res.fetchedUrls > 0) {
-        res.summary = L"Источники ответили (" + to_wstring(res.fetchedUrls) + L" из " + to_wstring(res.totalUrls) +
-                      L"), но новых пар процессор/сокет не распознано\n" +
-                      L"Подробный лог: " + res.logPath;
+        res.summary = L"Источники ответили (" + to_wstring(res.fetchedUrls) + L"/" + to_wstring(res.totalUrls) +
+                      L"), новых пар процессор/сокет не найдено. Лог: " + SOCKLOGFILE;
     } else {
-        res.summary = L"Не удалось загрузить данные о сокетах из интернета (проверьте доступ в сеть или файл sockets_urls.txt)";
-        if (!lastErr.empty()) res.summary += L"\nПричина: " + lastErr;
-        res.summary += L"\nПодробный лог: " + res.logPath;
+        res.summary = L"Ошибка обновления сокетов из сети. Подробности в лог-файле: " + SOCKLOGFILE;
     }
     appendSocketLog(L"Итог: " + clean(res.summary));
     appendSocketLog(L"=== Завершение обновления базы сокетов ===");
@@ -1517,7 +1538,7 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
     S psComp = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
                escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode Computer -Query '" +
                escapePsSingleQuote(compQuery) + L"' -AsKeyValue";
-    S cmdComp = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psComp + L"\"";
+    S cmdComp = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psComp);
     S outComp;
     if (!runHiddenCapture(cmdComp, 25000, CP_UTF8, outComp)) {
         statusNote = L" (ошибка вызова скрипта AD при поиске ПК)";
@@ -1540,7 +1561,7 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
     S psUser = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
                escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode User -Query '" +
                escapePsSingleQuote(userName) + L"' -AsKeyValue";
-    S cmdUser = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psUser + L"\"";
+    S cmdUser = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psUser);
     S outUser;
     if (!runHiddenCapture(cmdUser, 25000, CP_UTF8, outUser)) {
         statusNote = L" (ошибка вызова скрипта AD при поиске пользователя «" + userName + L"»)";
@@ -1614,8 +1635,7 @@ bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& e
     if (!GetTempPathW(MAX_PATH, tmpDir)) { errMsg = L"Не удалось получить временную папку."; return false; }
     outCsvPath = fs::path(tmpDir) / (L"pcbase_imp_" + to_wstring(GetTickCount()) + L".csv");
 
-    S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-           L"$src='" + escapePsSingleQuote(fs::absolute(excelPath).wstring()) + L"'; "
+    S ps = L"$src='" + escapePsSingleQuote(fs::absolute(excelPath).wstring()) + L"'; "
            L"$dst='" + escapePsSingleQuote(outCsvPath.wstring()) + L"'; "
            L"$xl=$null; $wb=$null; "
            L"try { "
@@ -1629,7 +1649,7 @@ bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& e
            L"  if ($xl) { try { $xl.Quit() } catch {} } "
            L"  Write-Output $_.Exception.Message; exit 1 "
            L"}";
-    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
+    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
     S out;
     bool ok = runHiddenCapture(cmd, 60000, CP_UTF8, out);
     error_code ec;
@@ -1664,8 +1684,7 @@ bool exportToExcelFile(const fs::path& destPath, S& errMsg) {
     S ext = lower(destPath.extension().wstring());
     int fmt = (ext == L".xls") ? 56 : 51;
 
-    S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-           L"$csv='" + escapePsSingleQuote(fs::absolute(tmpCsv).wstring()) + L"'; "
+    S ps = L"$csv='" + escapePsSingleQuote(fs::absolute(tmpCsv).wstring()) + L"'; "
            L"$dst='" + escapePsSingleQuote(fs::absolute(destPath).wstring()) + L"'; "
            L"$fmt=" + to_wstring(fmt) + L"; "
            L"$xl=$null; $wb=$null; "
@@ -1681,7 +1700,7 @@ bool exportToExcelFile(const fs::path& destPath, S& errMsg) {
            L"  if ($xl) { try { $xl.Quit() } catch {} } "
            L"  Write-Output $_.Exception.Message; exit 1 "
            L"}";
-    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
+    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
     S out;
     bool ok = runHiddenCapture(cmd, 60000, CP_UTF8, out);
     error_code ec;
@@ -1815,11 +1834,10 @@ S queryPcUptime(const S& pcName) {
     while (!host.empty() && host[0] == L'\\') host.erase(0, 1);
     if (!validHost(host)) return L"ошибка: неверное имя";
 
-    S psScript = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                 L"$remotePC='" + escapePsSingleQuote(host) + L"'; "
+    S psScript = L"$remotePC='" + escapePsSingleQuote(host) + L"'; "
                  L"$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem -ComputerName $remotePC -ErrorAction Stop).LastBootupTime; "
                  L"'{0} дн. {1:D2}:{2:D2}:{3:D2}' -f $u.Days,$u.Hours,$u.Minutes,$u.Seconds";
-    S psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + psScript + L"\"";
+    S psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psScript);
     S out;
     if (runHiddenCapture(psCmd, 20000, CP_UTF8, out)) {
         S res = clean(out);
@@ -1857,7 +1875,7 @@ S queryPcUptime(const S& pcName) {
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
        ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_UPD_SOCKETS,
        ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT, ID_EDIT0 = 200 };
-const int ID_LOGSTOP = 301, ID_LOGCLOSE = 302, ID_LOGCLEAR = 303, ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
+const int ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
           ID_COPY_ROW = 403, ID_COPY_CELL = 404, ID_OPEN_REPORT = 405;
 
 static const int EDF[9] = {F_DEPT, F_FIO, F_POS, F_LOC, F_PHONE, F_INV, F_SERIAL, F_NOTE, F_NAME};
@@ -2110,88 +2128,7 @@ S browseScript() {
     return GetOpenFileNameW(&o) ? S(fn) : S();
 }
 
-// ---- окно журнала (живой вывод report.cmd) ----
 atomic<bool> stopFlag(false);
-HWND hLog = 0, hLogEdit = 0, hLogStop = 0;
-HFONT logFont = 0;
-
-S timeStr() {
-    time_t t = time(0);
-    tm* tmv = localtime(&t);
-    wchar_t b[16];
-    wcsftime(b, 16, L"%H:%M:%S", tmv);
-    return b;
-}
-void appendLog(const S& t) {
-    if (!hLogEdit || !IsWindow(hLogEdit)) return;
-    if (GetWindowTextLengthW(hLogEdit) > 2000000) {
-        SendMessageW(hLogEdit, EM_SETSEL, 0, 1000000);
-        SendMessageW(hLogEdit, EM_REPLACESEL, FALSE, (LPARAM)L"");
-    }
-    SendMessageW(hLogEdit, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-    SendMessageW(hLogEdit, EM_REPLACESEL, FALSE, (LPARAM)t.c_str());
-    SendMessageW(hLogEdit, EM_SCROLLCARET, 0, 0);
-}
-LRESULT CALLBACK LogProc(HWND hw, UINT m, WPARAM wp, LPARAM lp) {
-    switch (m) {
-    case WM_CREATE: {
-        hLogEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_HSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | ES_AUTOHSCROLL,
-            0, 0, 10, 10, hw, (HMENU)1, GetModuleHandleW(0), 0);
-        logFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, FIXED_PITCH | FF_MODERN, L"Consolas");
-        SendMessageW(hLogEdit, WM_SETFONT, (WPARAM)logFont, TRUE);
-        SendMessageW(hLogEdit, EM_LIMITTEXT, 8000000, 0);
-        auto b = [&](const wchar_t* t, int id) {
-            HWND h = CreateWindowExW(0, L"BUTTON", t, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
-                                     0, 0, 10, 10, hw, (HMENU)(INT_PTR)id, GetModuleHandleW(0), 0);
-            SendMessageW(h, WM_SETFONT, (WPARAM)gFont, TRUE);
-            return h;
-        };
-        hLogStop = b(L"Остановить", ID_LOGSTOP);
-        b(L"Очистить", ID_LOGCLEAR);
-        b(L"Закрыть окно", ID_LOGCLOSE);
-        EnableWindow(hLogStop, FALSE);
-        return 0;
-    }
-    case WM_SIZE: {
-        int w = LOWORD(lp), h = HIWORD(lp);
-        MoveWindow(hLogEdit, 8, 8, w - 16, h - 56, TRUE);
-        MoveWindow(GetDlgItem(hw, ID_LOGSTOP), 8, h - 40, 130, 30, TRUE);
-        MoveWindow(GetDlgItem(hw, ID_LOGCLEAR), 146, h - 40, 110, 30, TRUE);
-        MoveWindow(GetDlgItem(hw, ID_LOGCLOSE), 264, h - 40, 130, 30, TRUE);
-        return 0;
-    }
-    case WM_COMMAND:
-        if (LOWORD(wp) == ID_LOGSTOP) {
-            stopFlag = true;
-            appendLog(L"\r\n>>> Остановка по запросу пользователя...\r\n");
-        } else if (LOWORD(wp) == ID_LOGCLEAR) SetWindowTextW(hLogEdit, L"");
-        else if (LOWORD(wp) == ID_LOGCLOSE) ShowWindow(hw, SW_HIDE);
-        return 0;
-    case WM_CLOSE:
-        ShowWindow(hw, SW_HIDE);
-        return 0;
-    }
-    return DefWindowProcW(hw, m, wp, lp);
-}
-void showLog() {
-    static bool reg = false;
-    if (!reg) {
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = LogProc;
-        wc.hInstance = GetModuleHandleW(0);
-        wc.hCursor = LoadCursor(0, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-        wc.lpszClassName = L"PcBaseLog";
-        RegisterClassW(&wc);
-        reg = true;
-    }
-    if (!hLog || !IsWindow(hLog))
-        hLog = CreateWindowExW(0, L"PcBaseLog", L"Журнал report.cmd", WS_OVERLAPPEDWINDOW,
-                               CW_USEDEFAULT, CW_USEDEFAULT, 960, 580, hMain, 0, GetModuleHandleW(0), 0);
-    ShowWindow(hLog, SW_SHOWNORMAL);
-    SetForegroundWindow(hLog);
-}
 
 struct RunRes { int code = -1; bool timeout = false, started = false, stopped = false; };
 RunRes runScript(const S& cmdline, const S& dir, DWORD timeoutMs, bool console, const function<void(const string&)>& onOut) {
@@ -2262,14 +2199,11 @@ RunRes runScript(const S& cmdline, const S& dir, DWORD timeoutMs, bool console, 
 
 void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
     auto* res = new ReportResult{{}, 0};
-    auto post = [&](const S& t) { PostMessageW(hw, WM_LOG, 0, (LPARAM)new S(t)); };
     for (size_t i = 0; i < hosts.size() && !stopFlag; i++) {
         PostMessageW(hw, WM_REPORT_PROGRESS, (WPARAM)(i * 6), (LPARAM)(hosts.size() * 6));
         PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Репорт: " + hosts[i] + L" (" + to_wstring(i + 1) + L" из " + to_wstring(hosts.size()) + L")"));
-        post(L"\r\n========== [" + timeStr() + L"] " + to_wstring(i + 1) + L"/" + to_wstring(hosts.size()) + L"  " + hosts[i] + L" ==========\r\n");
-        if (!validHost(hosts[i])) { res->failed.push_back(hosts[i] + L": недопустимое имя"); post(L"Недопустимое имя ПК, пропуск\r\n"); continue; }
+        if (!validHost(hosts[i])) { res->failed.push_back(hosts[i] + L": недопустимое имя"); continue; }
         S cmd = L"cmd.exe /s /c \"\"" + script + L"\" \"" + hosts[i] + L"\"" + (console ? L"" : L" /q") + L"\"";
-        post(L"Папка: " + dir + L"\r\nКоманда: " + cmd + L"\r\n\r\n");
         string all;
         int lastStep = 0;
         auto onOut = [&](const string& b) {
@@ -2279,11 +2213,6 @@ void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
                 int k = all[sp + 5] - '0';
                 if (k != lastStep) { lastStep = k; PostMessageW(hw, WM_REPORT_PROGRESS, (WPARAM)(i * 6 + (k - 1)), (LPARAM)(hosts.size() * 6)); }
             }
-            int n = MultiByteToWideChar(CP_OEMCP, 0, b.data(), (int)b.size(), 0, 0);
-            if (n <= 0) return;
-            S w(n, 0);
-            MultiByteToWideChar(CP_OEMCP, 0, b.data(), (int)b.size(), &w[0], n);
-            post(w);
         };
         RunRes rr = runScript(cmd, dir, 15 * 60 * 1000, console, onOut);
         S why;
@@ -2302,8 +2231,8 @@ void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
         }
         if (why.empty() && all.find("PING ERROR") != string::npos) why = L"нет ответа на ping";
         if (why.empty() && all.find("SHARE ERROR") != string::npos) why = L"нет доступа к admin$";
-        if (why.empty()) { res->okCount++; post(L"\r\n[" + timeStr() + L"] ГОТОВО: " + hosts[i] + L"\r\n"); }
-        else { res->failed.push_back(hosts[i] + L": " + why); post(L"\r\n[" + timeStr() + L"] ОШИБКА: " + hosts[i] + L" - " + why + L"\r\n"); }
+        if (why.empty()) res->okCount++;
+        else res->failed.push_back(hosts[i] + L": " + why);
     }
     PostMessageW(hw, WM_REPORT_PROGRESS, (WPARAM)(hosts.size() * 6), (LPARAM)(hosts.size() * 6));
     PostMessageW(hw, WM_REPORT_DONE, 0, (LPARAM)res);
@@ -2359,11 +2288,6 @@ void startReport(const vector<S>& hosts) {
     bool console = SendMessageW(chkConsole, BM_GETCHECK, 0, 0) == BST_CHECKED;
     stopFlag = false;
     setBusy(true);
-    if (!console) {
-        showLog();
-        EnableWindow(hLogStop, TRUE);
-        appendLog(L"\r\n########## [" + timeStr() + L"] Запуск: компьютеров " + to_wstring(hosts.size()) + L" ##########\r\n");
-    }
     setStatus(L"Репорт: 0 / " + to_wstring(hosts.size()));
     setProgress(0, hosts.size() * 6);
     thread(reportWorker, hMain, sp.wstring(), sp.parent_path().wstring(), hosts, console).detach();
@@ -2992,14 +2916,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         reloadSocketCache();
         setBusy(false);
         setStatus(clean(r->summary));
-        info(r->summary);
         delete r;
-        return 0;
-    }
-    case WM_LOG: {
-        auto* t = (S*)lp;
-        appendLog(*t);
-        delete t;
         return 0;
     }
     case WM_REPORT_PROGRESS:
@@ -3014,11 +2931,9 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_REPORT_DONE: {
         auto* r = (ReportResult*)lp;
         setBusy(false);
-        if (hLogStop) EnableWindow(hLogStop, FALSE);
         S msg = importReports();
         refreshList();
         S sum = L"Репорты: успешно " + to_wstring(r->okCount) + L", ошибок " + to_wstring(r->failed.size());
-        appendLog(L"\r\n########## [" + timeStr() + L"] " + sum + L". " + msg + L" ##########\r\n");
         setStatus(sum + L". " + msg);
         if (!r->failed.empty()) {
             S t = L"Не удалось получить репорт:\n";
