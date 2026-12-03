@@ -70,6 +70,11 @@ struct CpuSocketEntry {
 map<S, S> gSocketMap;
 vector<pair<S, S>> gSocketList;
 
+enum { ID_TIMER_PERIODIC_PING = 901 };
+const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
+           WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5, WM_STATUS = WM_APP + 6,
+           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9;
+
 // ---------- утилиты ----------
 S lower(S s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
 S upper(S s) { if (!s.empty()) CharUpperBuffW(&s[0], (DWORD)s.size()); return s; }
@@ -626,7 +631,6 @@ static vector<S> getSocketSourceUrls() {
     }
     if (!urls.empty()) return urls;
 
-    // Источники со списками процессоров и сокетов (TechPowerUp CPU Specs и Wikipedia)
     urls.push_back(L"https://www.techpowerup.com/cpu-specs/");
     urls.push_back(L"https://en.wikipedia.org/wiki/List_of_CPU_sockets");
     return urls;
@@ -1753,10 +1757,6 @@ S queryPcUptime(const S& pcName) {
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
        ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_UPD_SOCKETS,
        ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT, ID_EDIT0 = 200 };
-enum { ID_TIMER_PERIODIC_PING = 901 };
-const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
-           WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5, WM_STATUS = WM_APP + 6,
-           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9;
 const int ID_LOGSTOP = 301, ID_LOGCLOSE = 302, ID_LOGCLEAR = 303, ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
           ID_COPY_ROW = 403, ID_COPY_CELL = 404, ID_OPEN_REPORT = 405;
 
