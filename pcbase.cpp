@@ -229,7 +229,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -971,7 +971,6 @@ S extractPcNameFromReportStem(const S& stem) {
     else if (ls.rfind(L"report-", 0) == 0) s = s.substr(7);
     while (!s.empty() && s[0] == L'\\') s.erase(0, 1);
 
-    // Если в имени файла после имени ПК идёт метка даты/времени вида _20261203 или _2026-12-03
     size_t us = s.find(L'_');
     if (us != S::npos) {
         S tail = s.substr(us + 1);
@@ -1129,7 +1128,6 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
     while (!cleanComp.empty() && cleanComp[0] == L'\\') cleanComp.erase(0, 1);
     if (cleanComp.empty()) return;
 
-    // 1. Поиск компьютера в AD с добавлением "\\" в начало
     S compQuery = L"\\\\" + cleanComp;
     S psComp = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
                escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode Computer -Query '" +
@@ -1148,7 +1146,6 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
     if (p[F_IP].empty() && compKv.count(L"IPv4 адрес")) p[F_IP] = compKv[L"IPv4 адрес"];
     if (p[F_OS].empty() && compKv.count(L"ОС")) p[F_OS] = compKv[L"ОС"];
 
-    // 2. Берём имя пользователя из выдачи поиска компьютера и ищем пользователя в AD
     S userName = compKv.count(L"Имя пользователя") ? trim(compKv[L"Имя пользователя"]) : L"";
     if (userName.empty()) {
         statusNote = L" (в AD у ПК не указано «Имя пользователя»)";
@@ -1170,9 +1167,6 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
         return;
     }
 
-    // 3. Распределение полей по столбцам в базе:
-    // "фио"="Ф.И.О.", "код подр.", "организация"="Подразделение, код",
-    // "должность"="Должность", "телефон"="Телефон", "расположение"="Местоположение"
     if (userKv.count(L"ФИО")) p[F_FIO] = userKv[L"ФИО"];
     if (userKv.count(L"Должность")) p[F_POS] = userKv[L"Должность"];
     if (userKv.count(L"Телефон")) p[F_PHONE] = userKv[L"Телефон"];
@@ -1231,7 +1225,7 @@ int headerField(const S& h) {
     if (pre({L"примечание", L"комментарий", L"заметка", L"note", L"comment"})) return F_NOTE;
     return -1;
 }
-struct ListImport { int added = 0, updated = 0, skipped = 0; bool header = false; vector<S> newNames; S err; };
+struct ListImport { int added = 0, updated = 0, skipped = 0; bool header = false; vector<S> touchedNames; S err; };
 
 bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& errMsg) {
     wchar_t tmpDir[MAX_PATH];
@@ -1286,7 +1280,7 @@ bool exportToExcelFile(const fs::path& destPath, S& errMsg) {
     }
 
     S ext = lower(destPath.extension().wstring());
-    int fmt = (ext == L".xls") ? 56 : 51; // xlExcel8 (56) для .xls, xlOpenXMLWorkbook (51) для .xlsx
+    int fmt = (ext == L".xls") ? 56 : 51;
 
     S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
            L"$csv='" + escapePsSingleQuote(fs::absolute(tmpCsv).wstring()) + L"'; "
@@ -1349,14 +1343,17 @@ ListImport importListFile(const fs::path& path) {
         if (hasName) { map = m; start = 1; res.header = true; }
     }
     if (!res.header) map = rows[0].size() >= 2 ? vector<int>{F_NAME, F_FIO, F_DEPT, F_IP, F_INV} : vector<int>{F_NAME};
+    set<S> seenNames;
     for (size_t i = start; i < rows.size(); i++) {
         Pc p(NF);
         for (size_t c = 0; c < rows[i].size() && c < map.size(); c++)
             if (map[c] >= 0 && !rows[i][c].empty()) p[map[c]] = (map[c] == F_NOTE) ? cleanNote(rows[i][c]) : clean(rows[i][c]);
         S name = p[F_NAME];
         if (name.empty() || name[0] == L'#') { res.skipped++; continue; }
+        S ln = lower(name);
+        if (seenNames.insert(ln).second) res.touchedNames.push_back(name);
         int idx = findByName(name);
-        if (idx < 0) { db.push_back(p); res.added++; res.newNames.push_back(name); continue; }
+        if (idx < 0) { db.push_back(p); res.added++; continue; }
         bool changed = false;
         for (int f = 0; f < NF; f++)
             if (f != F_NAME && !p[f].empty() && db[idx][f] != p[f]) { db[idx][f] = p[f]; changed = true; }
@@ -1476,8 +1473,9 @@ S queryPcUptime(const S& pcName) {
 
 // ---------- GUI ----------
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
-       ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_EXPORT, ID_IMPORT_FILE, ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT,
-       ID_EDIT0 = 200 };
+       ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_SEARCH, ID_LIST,
+       ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT, ID_EDIT0 = 200 };
+enum { ID_TIMER_PERIODIC_PING = 901 };
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
            WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5, WM_STATUS = WM_APP + 6,
            WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8;
@@ -1490,19 +1488,30 @@ static const wchar_t* EDL[9] = {L"Подразделение, код:", L"Ф.И.
 
 HWND hMain, hList, hReports, hScript, hSearch, hInfo, hStatus, hEd[9], lblEd[9];
 HWND lblRep, lblScr, lblSearch, grpEdit, grpInfo, chkConsole, lblHint, hProg;
-HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnExport, btnImportFile, btnSave, btnAdd, btnDel;
+HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnSave, btnAdd, btnDel;
 HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
 int sortCol = 0;
 vector<int> view;
 S pinnedTopName;
 int lastCol = 0;
+
 bool chainUptimeAfterPing = false;
-vector<S> pendingUptimeNames;
+bool silentAutoPing = false;
+ULONGLONG lastAutoPingTick = 0;
+static const ULONGLONG AUTO_PING_INTERVAL_MS = 90ULL * 60ULL * 1000ULL; // 1:30
 
 struct PingResult { vector<S> names; vector<char> ok; };
 struct UptimeResult { vector<S> names; vector<S> uptimes; };
 struct ReportResult { vector<S> failed; int okCount; };
+
+bool isInQuietNightWindow() {
+    time_t now = time(nullptr);
+    tm* tmv = localtime(&now);
+    if (!tmv) return false;
+    // Запрет с 17:00 до 07:00 следующих суток: часы 17..23 и 0..6
+    return (tmv->tm_hour >= 17) || (tmv->tm_hour < 7);
+}
 
 S getText(HWND h) {
     int n = GetWindowTextLengthW(h);
@@ -1540,7 +1549,7 @@ void setProgress(size_t pos, size_t mx) {
 }
 void setBusy(bool b) {
     busy = b;
-    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnExport, btnImportFile, btnAdd, btnDel})
+    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnAdd, btnDel})
         EnableWindow(h, !b);
     ShowWindow(hProg, b ? SW_SHOW : SW_HIDE);
     if (b) setProgress(0, 1);
@@ -1643,14 +1652,17 @@ void layout(int w, int h) {
     MoveWindow(lblScr, m, 46, 135, 20, TRUE);
     MoveWindow(hScript, ex, 42, ew, 24, TRUE);
     MoveWindow(btnBrScr, w - m - btnW, 41, btnW, 26, TRUE);
-    MoveWindow(btnRunSel, 10, 76, 170, 28, TRUE);
-    MoveWindow(btnRunAll, 185, 76, 130, 28, TRUE);
-    MoveWindow(btnImport, 320, 76, 130, 28, TRUE);
-    MoveWindow(btnPingSel, 455, 76, 125, 28, TRUE);
-    MoveWindow(btnPingAll, 585, 76, 95, 28, TRUE);
-    MoveWindow(btnUptimeSel, 685, 76, 135, 28, TRUE);
-    MoveWindow(btnImportFile, 825, 76, 195, 28, TRUE);
-    MoveWindow(btnExport, 1025, 76, 115, 28, TRUE);
+
+    MoveWindow(btnRunSel, 10, 76, 155, 28, TRUE);
+    MoveWindow(btnRunAll, 170, 76, 115, 28, TRUE);
+    MoveWindow(btnImport, 290, 76, 120, 28, TRUE);
+    MoveWindow(btnPingSel, 415, 76, 110, 28, TRUE);
+    MoveWindow(btnPingAll, 530, 76, 85, 28, TRUE);
+    MoveWindow(btnUptimeSel, 620, 76, 125, 28, TRUE);
+    MoveWindow(btnAdLookup, 750, 76, 165, 28, TRUE);
+    MoveWindow(btnImportFile, 920, 76, 175, 28, TRUE);
+    MoveWindow(btnExport, 1100, 76, 105, 28, TRUE);
+
     MoveWindow(lblSearch, m, 114, 48, 20, TRUE);
     MoveWindow(hSearch, 60, 110, 300, 24, TRUE);
     MoveWindow(chkConsole, 375, 112, 175, 22, TRUE);
@@ -1986,10 +1998,10 @@ void doImport() {
     refreshList();
     setStatus(msg);
 }
-void startPingWithOptions(const vector<S>& names, const vector<S>& ips, bool chainUptime) {
+void startPingWithOptions(const vector<S>& names, const vector<S>& ips, bool chainUptime, bool silent) {
     if (names.empty()) return;
     chainUptimeAfterPing = chainUptime;
-    pendingUptimeNames = chainUptime ? names : vector<S>{};
+    silentAutoPing = silent;
     setBusy(true);
     setStatus(L"Ping: 0 / " + to_wstring(names.size()));
     setProgress(0, names.size());
@@ -2011,13 +2023,30 @@ void doPing(bool all) {
         for (int r : selectedRows()) { names.push_back(db[view[r]][F_NAME]); ips.push_back(db[view[r]][F_IP]); }
     }
     if (names.empty()) { info(all ? L"База пуста." : L"Выберите компьютеры в списке."); return; }
-    startPingWithOptions(names, ips, false);
+    startPingWithOptions(names, ips, false, false);
 }
 void doUptime() {
     vector<S> names;
     for (int r : selectedRows()) names.push_back(db[view[r]][F_NAME]);
     if (names.empty()) { info(L"Выберите компьютеры в списке."); return; }
     startUptimeForNames(names);
+}
+void doAdLookupForSelected() {
+    syncCfg();
+    auto sel = selectedDb();
+    if (sel.empty()) { info(L"Выберите компьютеры в списке."); return; }
+
+    int updatedCount = 0;
+    S lastNote;
+    for (int idx : sel) {
+        S note;
+        enrichPcFromAd(db[idx], note);
+        lastNote = note;
+        updatedCount++;
+    }
+    saveDb();
+    refreshList();
+    setStatus(L"Запрос данных из AD выполнен для ПК: " + to_wstring(updatedCount) + lastNote);
 }
 void doSave() {
     auto sel = selectedRows();
@@ -2137,8 +2166,8 @@ void doAdd() {
     refreshList();
     SetFocus(hEd[1]);
     selectByName(n);
-    setStatus(L"Добавлен: " + n + adNote + L". Проверяется ping и время работы...");
-    startPingWithOptions({n}, {p[F_IP]}, true);
+    setStatus(L"Добавлен: " + n + adNote + L". Проверяется ping...");
+    startPingWithOptions({n}, {p[F_IP]}, true, false);
 }
 bool setClipboard(const S& t) {
     if (!OpenClipboard(hMain)) return false;
@@ -2238,6 +2267,7 @@ void showContextMenu(LPARAM lp) {
     AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(mn, MF_STRING | ((sel.empty() || busy) ? MF_GRAYED : 0), ID_PING_SEL, L"Пинг\tCtrl+P");
     AppendMenuW(mn, MF_STRING | ((sel.empty() || busy) ? MF_GRAYED : 0), ID_UPTIME_SEL, L"Время работы ПК");
+    AppendMenuW(mn, MF_STRING | ((sel.empty() || busy) ? MF_GRAYED : 0), ID_AD_LOOKUP, L"Запросить данные из AD");
     AppendMenuW(mn, MF_STRING | (hasFile ? 0 : MF_GRAYED), ID_OPEN_REPORT, L"Открыть файл репорта\tCtrl+Enter");
     UINT cmd = (UINT)TrackPopupMenu(mn, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hMain, nullptr);
     DestroyMenu(mn);
@@ -2258,9 +2288,16 @@ void doImportFile() {
     S msg = L"Из файла: добавлено " + to_wstring(r.added) + L", обновлено " + to_wstring(r.updated) +
             L", пропущено " + to_wstring(r.skipped) + (r.header ? L" (поля заполнены по заголовкам столбцов)" : L"");
     setStatus(msg);
-    if (r.newNames.empty()) { info(msg); return; }
-    S q = msg + L"\n\nСнять репорт для новых компьютеров (" + to_wstring(r.newNames.size()) + L") сейчас?";
-    if (MessageBoxW(hMain, q.c_str(), L"pcbase", MB_YESNO | MB_ICONQUESTION) == IDYES) startReport(r.newNames);
+
+    if (!r.touchedNames.empty()) {
+        vector<S> ips;
+        ips.reserve(r.touchedNames.size());
+        for (const auto& nm : r.touchedNames) {
+            int idx = findByName(nm);
+            ips.push_back(idx >= 0 ? db[idx][F_IP] : S());
+        }
+        startPingWithOptions(r.touchedNames, ips, true, false);
+    }
 }
 void doDel() {
     auto sel = selectedRows();
@@ -2336,6 +2373,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         btnPingSel = mkBtn(L"Ping выбранных", ID_PING_SEL);
         btnPingAll = mkBtn(L"Ping всех", ID_PING_ALL);
         btnUptimeSel = mkBtn(L"Время работы ПК", ID_UPTIME_SEL);
+        btnAdLookup = mkBtn(L"Запросить данные из AD", ID_AD_LOOKUP);
         btnExport = mkBtn(L"Экспорт...", ID_EXPORT);
         btnImportFile = mkBtn(L"Импорт (xlsx/xls/csv/txt)...", ID_IMPORT_FILE);
         chkConsole = mk(L"BUTTON", L"Репорт в окне консоли", BS_AUTOCHECKBOX | WS_TABSTOP, ID_CONSOLE);
@@ -2366,8 +2404,24 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SetWindowTextW(hReports, cfg.reports.c_str());
         SetWindowTextW(hScript, cfg.script.c_str());
+        lastAutoPingTick = GetTickCount64();
+        SetTimer(hw, ID_TIMER_PERIODIC_PING, 60000, nullptr);
         return 0;
     }
+    case WM_TIMER:
+        if (wp == ID_TIMER_PERIODIC_PING) {
+            if (busy || db.empty() || isInQuietNightWindow()) return 0;
+            ULONGLONG nowTick = GetTickCount64();
+            if (nowTick - lastAutoPingTick >= AUTO_PING_INTERVAL_MS) {
+                lastAutoPingTick = nowTick;
+                vector<S> names, ips;
+                names.reserve(db.size());
+                ips.reserve(db.size());
+                for (const auto& p : db) { names.push_back(p[F_NAME]); ips.push_back(p[F_IP]); }
+                startPingWithOptions(names, ips, false, true);
+            }
+        }
+        return 0;
     case WM_SIZE:
         layout(LOWORD(lp), HIWORD(lp));
         return 0;
@@ -2400,6 +2454,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_PING_SEL: doPing(false); break;
         case ID_PING_ALL: doPing(true); break;
         case ID_UPTIME_SEL: doUptime(); break;
+        case ID_AD_LOOKUP: doAdLookupForSelected(); break;
         case ID_EXPORT: doExport(); break;
         case ID_IMPORT_FILE: doImportFile(); break;
         case ID_COPY_CELL: {
@@ -2486,22 +2541,38 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         auto* r = (PingResult*)lp;
         int on = 0, off = 0;
         S t = nowStr();
+        vector<S> onlineNames;
         for (size_t k = 0; k < r->names.size(); k++) {
             int i = findByName(r->names[k]);
             if (i >= 0) db[i][F_PING] = (r->ok[k] ? L"online " : L"offline ") + t;
-            (r->ok[k] ? on : off)++;
+            if (r->ok[k]) {
+                on++;
+                onlineNames.push_back(r->names[k]);
+            } else {
+                off++;
+            }
         }
-        delete r;
-        saveDb();
         bool runChain = chainUptimeAfterPing;
-        vector<S> chainNames = pendingUptimeNames;
+        bool wasSilent = silentAutoPing;
+        delete r;
         chainUptimeAfterPing = false;
-        pendingUptimeNames.clear();
+        silentAutoPing = false;
+
+        saveDb();
         setBusy(false);
         refreshList();
-        if (runChain && !chainNames.empty()) {
-            setStatus(L"Ping завершён (доступно: " + to_wstring(on) + L", недоступно: " + to_wstring(off) + L"). Проверяется время работы ПК...");
-            startUptimeForNames(chainNames);
+
+        if (runChain) {
+            if (!onlineNames.empty()) {
+                setStatus(L"Ping завершён (доступно: " + to_wstring(on) + L", недоступно: " + to_wstring(off) +
+                          L"). Опрос времени работы только для доступных ПК...");
+                startUptimeForNames(onlineNames);
+            } else {
+                setStatus(L"Ping завершён (доступно: 0, недоступно: " + to_wstring(off) +
+                          L"). Время работы не проверялось — ПК не пингуются.");
+            }
+        } else if (wasSilent) {
+            setStatus(L"Авто-ping (1:30): доступно " + to_wstring(on) + L", недоступно " + to_wstring(off) + L" [" + timeStr() + L"]");
         } else {
             setStatus(L"Ping завершён. Доступно: " + to_wstring(on) + L", недоступно: " + to_wstring(off));
         }
@@ -2558,6 +2629,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_CLOSE: {
+        KillTimer(hw, ID_TIMER_PERIODIC_PING);
         WINDOWPLACEMENT pl{};
         pl.length = sizeof pl;
         if (GetWindowPlacement(hw, &pl)) {
