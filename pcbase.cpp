@@ -57,6 +57,7 @@ static const wchar_t* DBFILE = L"pcbase.sqlite3";
 static const wchar_t* SOCKDBFILE = L"sockets.sqlite3";
 static const wchar_t* SOCKSEED = L"sockets_seed.csv";
 static const wchar_t* SOCKURLS = L"sockets_urls.txt";
+static const wchar_t* SOCKLOGFILE = L"sockets_update.log";
 static const wchar_t* OLD_TSV = L"pcbase.tsv";
 sqlite3* gdb = nullptr;
 sqlite3* gsdb = nullptr;
@@ -132,6 +133,20 @@ S nowStr() {
     wchar_t b[32];
     wcsftime(b, 32, L"%Y-%m-%d %H:%M", tmv);
     return b;
+}
+S nowFullStr() {
+    time_t t = time(0);
+    tm* tmv = localtime(&t);
+    wchar_t b[32];
+    wcsftime(b, 32, L"%Y-%m-%d %H:%M:%S", tmv);
+    return b;
+}
+void appendSocketLog(const S& line) {
+    error_code ec;
+    fs::path p = fs::absolute(SOCKLOGFILE, ec);
+    ofstream f(p, ios::binary | ios::app);
+    if (!f) return;
+    f << toUtf8(L"[" + nowFullStr() + L"] " + line + L"\r\n");
 }
 S normKey(const S& s) {
     S r;
@@ -608,25 +623,31 @@ bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText)
     return ok && exitCode == 0;
 }
 
-// ---------- обновление sockets.sqlite3 через интернет ----------
+// ---------- обновление sockets.sqlite3 через интернет + подробный лог ----------
 struct SocketWebUpdateResult {
     int fetchedUrls = 0;
     int totalUrls = 0;
     int upserted = 0;
+    S logPath;
     S summary;
 };
 
-static vector<S> getSocketSourceUrls() {
+static vector<S> getSocketSourceUrls(bool& hasCustomFile, size_t& customCount) {
     vector<S> urls;
+    hasCustomFile = false;
+    customCount = 0;
     error_code ec;
     if (fs::exists(SOCKURLS, ec)) {
+        hasCustomFile = true;
         wistringstream ss(decode(readFile(SOCKURLS)));
         S line;
         while (getline(ss, line)) {
             line = trim(line);
             if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
-            if (lower(line).rfind(L"http://", 0) == 0 || lower(line).rfind(L"https://", 0) == 0)
+            if (lower(line).rfind(L"http://", 0) == 0 || lower(line).rfind(L"https://", 0) == 0) {
                 urls.push_back(line);
+                customCount++;
+            }
         }
     }
     if (!urls.empty()) return urls;
@@ -684,13 +705,14 @@ static bool looksLikeCpuModel(const S& s) {
     return false;
 }
 
-static void parseSocketRecordsFromText(const S& raw, vector<tuple<S, S, S, int>>& outRecords) {
+static size_t parseSocketRecordsFromText(const S& raw, vector<tuple<S, S, S, int>>& outRecords) {
+    size_t added = 0;
     wistringstream ss(raw);
     S line;
     while (getline(ss, line)) {
         if (!line.empty() && line.back() == L'\r') line.pop_back();
         line = trim(line);
-        if (line.empty() || line[0] == L'#' || lower(line).rfind(L"err:", 0) == 0) continue;
+        if (line.empty() || line[0] == L'#' || lower(line).rfind(L"err:", 0) == 0 || lower(line).rfind(L"meta:", 0) == 0) continue;
 
         wchar_t delim = L'\0';
         for (wchar_t d : {L'\t', L'|', L';', L','}) {
@@ -727,21 +749,45 @@ static void parseSocketRecordsFromText(const S& raw, vector<tuple<S, S, S, int>>
         }
         if (!model.empty() && !sock.empty() && looksLikeCpuModel(model)) {
             S kn = normCpuKey(model);
-            if (!kn.empty()) outRecords.emplace_back(kn, clean(model), sock, yr);
+            if (!kn.empty()) {
+                outRecords.emplace_back(kn, clean(model), sock, yr);
+                added++;
+            }
         }
     }
+    return added;
 }
 
 SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
     SocketWebUpdateResult res;
-    vector<S> urls = getSocketSourceUrls();
+    error_code ec;
+    res.logPath = fs::absolute(SOCKLOGFILE, ec).wstring();
+
+    appendSocketLog(L"=== Начало обновления базы сокетов sockets.sqlite3 ===");
+    appendSocketLog(L"Рабочая папка: " + fs::current_path(ec).wstring());
+    appendSocketLog(L"Файл БД сокетов: " + fs::absolute(SOCKDBFILE, ec).wstring());
+    appendSocketLog(L"Файл seed: " + fs::absolute(SOCKSEED, ec).wstring() +
+                    (fs::exists(SOCKSEED, ec) ? L" (найден)" : L" (не найден)"));
+
+    bool hasUrlsFile = false;
+    size_t customUrlsCount = 0;
+    vector<S> urls = getSocketSourceUrls(hasUrlsFile, customUrlsCount);
     res.totalUrls = (int)urls.size();
+
+    if (hasUrlsFile && customUrlsCount > 0)
+        appendSocketLog(L"Источник URL: " + fs::absolute(SOCKURLS, ec).wstring() + L" (" + to_wstring(customUrlsCount) + L" URL)");
+    else if (hasUrlsFile)
+        appendSocketLog(L"Файл sockets_urls.txt пуст или без http/https URL — использованы резервные URL по умолчанию (" + to_wstring(urls.size()) + L")");
+    else
+        appendSocketLog(L"Файл sockets_urls.txt не найден — использованы URL по умолчанию (" + to_wstring(urls.size()) + L")");
+
     vector<tuple<S, S, S, int>> collected;
     S lastErr;
 
     for (size_t i = 0; i < urls.size(); i++) {
         PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Обновление сокетов: загрузка " + to_wstring(i + 1) + L" / " + to_wstring(urls.size()) + L"..."));
         PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)urls.size());
+        appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] Запрос URL: " + urls[i]);
 
         S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
                L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } "
@@ -750,6 +796,8 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
                L"  $hdr=@{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'; 'Accept'='text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7' }; "
                L"  $resp = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 25 -Headers $hdr; "
                L"  $body = [string]$resp.Content; "
+               L"  $stCode = if ($resp.StatusCode) { $resp.StatusCode } else { 200 }; "
+               L"  Write-Output ('META:status=' + $stCode + ';len=' + $body.Length); "
                L"  if ($body -match '<tr\\b') { "
                L"    $rows = [regex]::Matches($body, '(?is)<tr[^>]*>(.*?)</tr>'); "
                L"    foreach ($r in $rows) { "
@@ -767,30 +815,47 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
                L"    $body "
                L"  } "
                L"} catch { "
-               L"  Write-Output ('ERR:' + $_.Exception.Message); exit 1 "
+               L"  $detail = $_.Exception.Message; "
+               L"  if ($_.Exception.InnerException) { $detail += ' | Inner: ' + $_.Exception.InnerException.Message } "
+               L"  Write-Output ('ERR:' + $detail); exit 1 "
                L"}";
         S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
         S out;
         bool ok = runHiddenCapture(cmd, 35000, CP_UTF8, out);
-        if (!out.empty()) {
-            size_t errPos = out.find(L"ERR:");
-            if (errPos != S::npos) {
-                size_t eol = out.find_first_of(L"\r\n", errPos);
-                lastErr = trim(out.substr(errPos + 4, eol == S::npos ? S::npos : eol - (errPos + 4)));
-            }
-            size_t before = collected.size();
-            parseSocketRecordsFromText(out, collected);
-            if (ok && (collected.size() > before || out.find(L"\t") != S::npos || out.find(L",") != S::npos || out.find(L";") != S::npos))
-                res.fetchedUrls++;
+
+        S metaInfo = L"нет метаданных";
+        S errDetail;
+        wistringstream lss(out);
+        S ln;
+        while (getline(lss, ln)) {
+            if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
+            if (ln.rfind(L"META:", 0) == 0) metaInfo = ln.substr(5);
+            else if (ln.rfind(L"ERR:", 0) == 0) errDetail = trim(ln.substr(4));
+        }
+        if (errDetail.empty() && !ok) {
+            errDetail = trim(out).empty() ? L"PowerShell вернул ошибку без текста (возможен таймаут или блокировка запуска)" : clean(out);
+        }
+
+        size_t parsedFromUrl = parseSocketRecordsFromText(out, collected);
+        if (!errDetail.empty()) {
+            lastErr = errDetail;
+            appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] ОШИБКА: " + errDetail +
+                            L" (распознано записей: " + to_wstring(parsedFromUrl) + L")");
+        } else {
+            res.fetchedUrls++;
+            appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] ОК (" + metaInfo +
+                            L"), распознано пар процессор/сокет: " + to_wstring(parsedFromUrl));
         }
     }
 
     PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)urls.size(), (LPARAM)urls.size());
+    appendSocketLog(L"Всего распознано записей со всех источников: " + to_wstring(collected.size()));
 
     if (!collected.empty() && gsdb) {
         sockDbExec("BEGIN IMMEDIATE");
         sqlite3_stmt* st = nullptr;
         bool ok = false;
+        S dbErr;
         if (sqlite3_prepare_v2(gsdb,
             "INSERT INTO cpu_sockets(cpu_norm, cpu_model, socket, year, source) VALUES(?1,?2,?3,?4,'web') "
             "ON CONFLICT(cpu_norm) DO UPDATE SET "
@@ -804,25 +869,46 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
                 sqlite3_bind_text16(st, 2, get<1>(rec).c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_text16(st, 3, get<2>(rec).c_str(), -1, SQLITE_TRANSIENT);
                 sqlite3_bind_int(st, 4, get<3>(rec));
-                if (sqlite3_step(st) != SQLITE_DONE) { ok = false; break; }
+                if (sqlite3_step(st) != SQLITE_DONE) {
+                    ok = false;
+                    const wchar_t* em = (const wchar_t*)sqlite3_errmsg16(gsdb);
+                    if (em) dbErr = em;
+                    break;
+                }
                 sqlite3_reset(st);
             }
             sqlite3_finalize(st);
+        } else {
+            const wchar_t* em = (const wchar_t*)sqlite3_errmsg16(gsdb);
+            if (em) dbErr = em;
         }
         sockDbExec(ok ? "COMMIT" : "ROLLBACK");
-        if (ok) res.upserted = (int)collected.size();
+        if (ok) {
+            res.upserted = (int)collected.size();
+            appendSocketLog(L"Запись в sockets.sqlite3 выполнена успешно: " + to_wstring(res.upserted) + L" записей");
+        } else {
+            appendSocketLog(L"ОШИБКА записи в sockets.sqlite3: " + (dbErr.empty() ? L"неизвестная ошибка SQLite" : dbErr));
+        }
     }
+
+    reloadSocketCache();
+    appendSocketLog(L"Актуальный размер кеша сокетов в памяти: " + to_wstring(gSocketList.size()));
 
     if (res.upserted > 0) {
         res.summary = L"База сокетов обновлена из сети: обработано записей " + to_wstring(res.upserted) +
-                      L" (источников ответило: " + to_wstring(res.fetchedUrls) + L" из " + to_wstring(res.totalUrls) + L")";
+                      L" (источников ответило: " + to_wstring(res.fetchedUrls) + L" из " + to_wstring(res.totalUrls) + L")\n" +
+                      L"Подробный лог: " + res.logPath;
     } else if (res.fetchedUrls > 0) {
         res.summary = L"Источники ответили (" + to_wstring(res.fetchedUrls) + L" из " + to_wstring(res.totalUrls) +
-                      L"), но новых пар процессор/сокет не распознано";
+                      L"), но новых пар процессор/сокет не распознано\n" +
+                      L"Подробный лог: " + res.logPath;
     } else {
         res.summary = L"Не удалось загрузить данные о сокетах из интернета (проверьте доступ в сеть или файл sockets_urls.txt)";
         if (!lastErr.empty()) res.summary += L"\nПричина: " + lastErr;
+        res.summary += L"\nПодробный лог: " + res.logPath;
     }
+    appendSocketLog(L"Итог: " + clean(res.summary));
+    appendSocketLog(L"=== Завершение обновления базы сокетов ===");
     return res;
 }
 
@@ -2905,7 +2991,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         auto* r = (SocketWebUpdateResult*)lp;
         reloadSocketCache();
         setBusy(false);
-        setStatus(r->summary);
+        setStatus(clean(r->summary));
         info(r->summary);
         delete r;
         return 0;
