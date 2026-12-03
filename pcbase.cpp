@@ -963,42 +963,93 @@ Pc parseReport(const fs::path& path) {
     return r;
 }
 
-S extractPcNameFromReportStem(const S& stem) {
+// ---- сопоставление файла репорта report_<ИМЯ ПК>_<ГГГГ-ММ-ДД>_<ЧЧ-ММ-СС>.txt с компьютером из столбца «Имя ПК» ----
+// Имя ПК может содержать «_» и «-» (D421_216_5, cikt-kmf), поэтому от имени файла отрезается только суффикс с датой и временем.
+static bool digitsAt(const S& s, size_t a, size_t n) {
+    if (a + n > s.size()) return false;
+    for (size_t k = a; k < a + n; k++) if (!iswdigit(s[k])) return false;
+    return true;
+}
+static bool hasDateTimeSuffix(const S& s) {          // ..._2026-12-03_11-27-13 (20 символов)
+    if (s.size() < 21) return false;
+    size_t p = s.size() - 20;
+    return s[p] == L'_' && digitsAt(s, p + 1, 4) && s[p + 5] == L'-' && digitsAt(s, p + 6, 2) && s[p + 8] == L'-' &&
+           digitsAt(s, p + 9, 2) && s[p + 11] == L'_' && digitsAt(s, p + 12, 2) && s[p + 14] == L'-' &&
+           digitsAt(s, p + 15, 2) && s[p + 17] == L'-' && digitsAt(s, p + 18, 2);
+}
+// Варианты имени ПК из имени файла (первым - самый вероятный)
+vector<S> pcNameCandidatesFromStem(const S& stem) {
     S s = trim(stem);
     while (!s.empty() && s[0] == L'\\') s.erase(0, 1);
     S ls = lower(s);
-    if (ls.rfind(L"report_", 0) == 0) s = s.substr(7);
-    else if (ls.rfind(L"report-", 0) == 0) s = s.substr(7);
+    if (ls.rfind(L"report_", 0) == 0 || ls.rfind(L"report-", 0) == 0) s = s.substr(7);
     while (!s.empty() && s[0] == L'\\') s.erase(0, 1);
-
-    size_t us = s.find(L'_');
-    if (us != S::npos) {
-        S tail = s.substr(us + 1);
+    vector<S> out;
+    auto add = [&](const S& x) {
+        S t = trim(x);
+        if (!t.empty() && find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+    };
+    if (hasDateTimeSuffix(s)) add(s.substr(0, s.size() - 20));         // стандартное имя файла: report_ИМЯ_дата_время
+    // запасные варианты для нестандартных имён: весь остаток и остаток без одного/двух хвостовых блоков из цифр и «-»
+    S cur = s;
+    add(cur);
+    for (int k = 0; k < 2; k++) {
+        size_t us = cur.rfind(L'_');
+        if (us == S::npos) break;
+        S tail = cur.substr(us + 1);
         int digits = 0;
-        for (wchar_t c : tail) if (iswdigit(c)) digits++;
-        if (digits >= 6) s = s.substr(0, us);
+        bool onlyDigits = !tail.empty();
+        for (wchar_t c : tail) { if (iswdigit(c)) digits++; else if (c != L'-') onlyDigits = false; }
+        if (!onlyDigits || digits < 4) break;
+        cur = cur.substr(0, us);
+        add(cur);
     }
-    return trim(s);
+    return out;
+}
+S extractPcNameFromReportStem(const S& stem) {
+    auto v = pcNameCandidatesFromStem(stem);
+    return v.empty() ? S() : v[0];
+}
+static S shortHostName(const S& n) {                 // "evgen.kamaz.local" -> "evgen"
+    S t = lower(trim(n));
+    size_t d = t.find(L'.');
+    return d == S::npos ? t : t.substr(0, d);
 }
 
 int matchExistingPcForReport(const fs::path& filePath, const Pc& parsed) {
-    S stem = filePath.stem().wstring();
-    S hintName = extractPcNameFromReportStem(stem);
-    if (!hintName.empty()) {
-        int idx = findByName(hintName);
-        if (idx >= 0) return idx;
+    auto cands = pcNameCandidatesFromStem(filePath.stem().wstring());
+    S inReport = trim(parsed[F_NAME]);                                 // «Имя компьютера» из самого репорта - запасной вариант
+    if (!inReport.empty() && find(cands.begin(), cands.end(), inReport) == cands.end()) cands.push_back(inReport);
+
+    // 1) точное совпадение (регистр не важен)
+    for (auto& c : cands) { int idx = findByName(c); if (idx >= 0) return idx; }
+
+    // 2) без учёта регистра и знаков «_», «-», «.», пробелов (D421_216_5 = d421-216-5), если запись одна
+    for (auto& c : cands) {
+        S k = normKey(c);
+        if (k.empty()) continue;
+        int hit = -1, cnt = 0;
+        for (size_t i = 0; i < db.size(); i++) if (normKey(db[i][F_NAME]) == k) { hit = (int)i; cnt++; }
+        if (cnt == 1) return hit;
     }
-    auto parts = splitBy(stem, L'_');
-    if (parts.size() >= 2 && !trim(parts[1]).empty()) {
-        int idx = findByName(parts[1]);
-        if (idx >= 0) return idx;
-    }
-    S fn = lower(parsed[F_FILE]);
-    if (!fn.empty()) {
+
+    // 3) короткое и полное имя (evgen и evgen.kamaz.local), если запись одна
+    for (auto& c : cands) {
+        S sc = shortHostName(c);
+        if (sc.empty()) continue;
+        int hit = -1, cnt = 0;
         for (size_t i = 0; i < db.size(); i++) {
-            if (lower(db[i][F_FILE]) == fn) return (int)i;
+            S dn = trim(db[i][F_NAME]);
+            if (dn.find(L'.') == S::npos && c.find(L'.') == S::npos) continue;       // без точек это уже проверено выше
+            if (shortHostName(dn) == sc) { hit = (int)i; cnt++; }
         }
+        if (cnt == 1) return hit;
     }
+
+    // 4) файл, уже связанный с записью при прошлом импорте
+    S fn = lower(parsed[F_FILE]);
+    if (!fn.empty())
+        for (size_t i = 0; i < db.size(); i++) if (lower(db[i][F_FILE]) == fn) return (int)i;
     return -1;
 }
 
@@ -1006,13 +1057,14 @@ S importReports() {
     error_code ec;
     if (!fs::is_directory(cfg.reports, ec)) return L"Папка репортов не найдена: " + cfg.reports;
     int upd = 0, skippedNoPc = 0, files = 0;
+    vector<S> unmatched;
     for (auto& e : fs::directory_iterator(cfg.reports, ec)) {
         if (!e.is_regular_file()) continue;
         if (lower(e.path().extension().wstring()) != L".txt") continue;
         files++;
         Pc p = parseReport(e.path());
         int i = matchExistingPcForReport(e.path(), p);
-        if (i < 0) { skippedNoPc++; continue; }
+        if (i < 0) { skippedNoPc++; if (unmatched.size() < 3) unmatched.push_back(extractPcNameFromReportStem(e.path().stem().wstring())); continue; }
         if (!db[i][F_DATE].empty() && p[F_DATE] < db[i][F_DATE]) continue;
         for (int f = F_DEPT; f < NF; f++) {
             if (f == F_NAME || f == F_NOTE || f == F_PING || f == F_UPTIME) continue;
@@ -1022,8 +1074,15 @@ S importReports() {
     }
     sortDbByName();
     saveDb();
-    return L"Импорт: файлов " + to_wstring(files) + L", обновлено " + to_wstring(upd) +
-           L", без ПК в базе " + to_wstring(skippedNoPc);
+    S msg = L"Импорт: файлов " + to_wstring(files) + L", обновлено " + to_wstring(upd) +
+            L", без ПК в базе " + to_wstring(skippedNoPc);
+    if (!unmatched.empty()) {                                  // какие имена из файлов не нашлись в столбце «Имя ПК»
+        msg += L" (";
+        for (size_t k = 0; k < unmatched.size(); k++) msg += (k ? L", " : L"") + unmatched[k];
+        if (skippedNoPc > (int)unmatched.size()) msg += L", ...";
+        msg += L")";
+    }
+    return msg;
 }
 
 // ---------- скрытый запуск консольной утилиты и захват вывода ----------
