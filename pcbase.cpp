@@ -1383,12 +1383,18 @@ void refreshList() {
     setStatus(L"Записей в базе: " + to_wstring(db.size()) + L", показано: " + to_wstring(view.size()));
 }
 void selectByName(const S& n) {
-    for (size_t r = 0; r < view.size(); r++)
+    for (size_t r = 0; r < view.size(); r++) {
         if (lower(db[view[r]][F_NAME]) == lower(n)) {
+            inRefresh = true;
+            ListView_SetItemState(hList, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
             ListView_SetItemState(hList, (int)r, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            inRefresh = false;
             ListView_EnsureVisible(hList, (int)r, FALSE);
+            UpdateWindow(hList);
+            onSelect();
             return;
         }
+    }
 }
 
 void layout(int w, int h) {
@@ -1884,8 +1890,8 @@ void doAdd() {
     saveDb();
     SetWindowTextW(hSearch, L"");
     refreshList();
-    selectByName(n);
     SetFocus(hEd[1]);
+    selectByName(n);
     setStatus(L"Добавлен: " + n + L". Проверяется ping и время работы...");
     startPingWithOptions({n}, {L""}, true);
 }
