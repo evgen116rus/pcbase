@@ -56,6 +56,7 @@ static const wchar_t* INI = L"pcbase.ini";
 static const wchar_t* DBFILE = L"pcbase.sqlite3";
 static const wchar_t* SOCKDBFILE = L"sockets.sqlite3";
 static const wchar_t* SOCKSEED = L"sockets_seed.csv";
+static const wchar_t* SOCKURLS = L"sockets_urls.txt";
 static const wchar_t* OLD_TSV = L"pcbase.tsv";
 sqlite3* gdb = nullptr;
 sqlite3* gsdb = nullptr;
@@ -536,6 +537,277 @@ S lookupSocketInDb(const S& cpuRaw) {
     return L"";
 }
 
+// ---------- скрытый запуск консольной утилиты и захват вывода ----------
+bool validHost(const S& h) {
+    if (h.empty()) return false;
+    for (wchar_t c : h) if (!(iswalnum(c) || c == L'.' || c == L'-' || c == L'_')) return false;
+    return true;
+}
+
+bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText) {
+    outText.clear();
+    HANDLE rd = 0, wr = 0, nul = 0;
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    vector<wchar_t> c(cmdline.begin(), cmdline.end());
+    c.push_back(0);
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl{};
+    jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof jl);
+    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    string raw;
+    DWORD exitCode = 1;
+    if (ok) {
+        AssignProcessToJobObject(job, pi.hProcess);
+        ResumeThread(pi.hThread);
+        auto drain = [&]() {
+            DWORD av = 0;
+            char buf[2048];
+            while (PeekNamedPipe(rd, 0, 0, 0, &av, 0) && av > 0) {
+                DWORD n = 0;
+                if (!ReadFile(rd, buf, min<DWORD>(av, sizeof buf), &n, 0) || !n) break;
+                raw.append(buf, n);
+            }
+        };
+        DWORD t0 = GetTickCount();
+        for (;;) {
+            drain();
+            if (WaitForSingleObject(pi.hProcess, 80) == WAIT_OBJECT_0) break;
+            if (GetTickCount() - t0 > timeoutMs) { TerminateJobObject(job, 1); break; }
+        }
+        drain();
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    CloseHandle(job);
+    CloseHandle(rd);
+    if (nul) CloseHandle(nul);
+    if (!raw.empty()) {
+        int n = MultiByteToWideChar(outCp, 0, raw.data(), (int)raw.size(), 0, 0);
+        if (n > 0) {
+            outText.resize(n);
+            MultiByteToWideChar(outCp, 0, raw.data(), (int)raw.size(), &outText[0], n);
+        }
+    }
+    return ok && exitCode == 0;
+}
+
+// ---------- обновление sockets.sqlite3 через интернет ----------
+struct SocketWebUpdateResult {
+    int fetchedUrls = 0;
+    int totalUrls = 0;
+    int upserted = 0;
+    S summary;
+};
+
+static vector<S> getSocketSourceUrls() {
+    vector<S> urls;
+    error_code ec;
+    if (fs::exists(SOCKURLS, ec)) {
+        wistringstream ss(decode(readFile(SOCKURLS)));
+        S line;
+        while (getline(ss, line)) {
+            line = trim(line);
+            if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
+            if (lower(line).rfind(L"http://", 0) == 0 || lower(line).rfind(L"https://", 0) == 0)
+                urls.push_back(line);
+        }
+    }
+    if (!urls.empty()) return urls;
+
+    // Источники со списками процессоров и сокетов (TechPowerUp CPU Specs и Wikipedia)
+    urls.push_back(L"https://www.techpowerup.com/cpu-specs/");
+    urls.push_back(L"https://en.wikipedia.org/wiki/List_of_CPU_sockets");
+    return urls;
+}
+
+static S normalizeSocketLabel(const S& raw) {
+    S s = trim(raw);
+    while (!s.empty() && (s.front() == L'[' || s.front() == L'(' || s.front() == L'"' || s.front() == L'\'')) s.erase(0, 1);
+    while (!s.empty() && (s.back() == L']' || s.back() == L')' || s.back() == L'"' || s.back() == L'\'' || s.back() == L',' || s.back() == L';')) s.pop_back();
+    s = trim(s);
+    S lo = lower(s);
+    if (lo.empty()) return L"";
+    if (lo.rfind(L"lga", 0) == 0) {
+        S rest = trim(s.substr(3));
+        while (!rest.empty() && (rest.front() == L' ' || rest.front() == L'-')) rest.erase(0, 1);
+        if (!rest.empty()) return L"LGA" + upper(rest);
+    }
+    if (lo.rfind(L"socket ", 0) == 0) {
+        S rest = trim(s.substr(7));
+        if (lower(rest).rfind(L"am", 0) == 0 || lower(rest).rfind(L"fm", 0) == 0 || lower(rest).rfind(L"lga", 0) == 0 || lower(rest).rfind(L"bga", 0) == 0)
+            return upper(rest);
+        return L"Socket " + rest;
+    }
+    if (lo.rfind(L"am", 0) == 0 || lo.rfind(L"fm", 0) == 0 || lo.rfind(L"bga", 0) == 0 || lo.rfind(L"sp", 0) == 0 || lo.rfind(L"tr", 0) == 0)
+        return upper(s);
+    return s;
+}
+
+static bool looksLikeSocket(const S& s) {
+    S lo = lower(s);
+    if (lo.size() < 2 || lo.size() > 28) return false;
+    if (lo.find(L"lga") != S::npos || lo.find(L"socket") != S::npos || lo.find(L"bga") != S::npos) return true;
+    if (lo.rfind(L"am", 0) == 0 && lo.size() <= 7) return true;
+    if (lo.rfind(L"fm", 0) == 0 && lo.size() <= 7) return true;
+    if (lo.rfind(L"sp", 0) == 0 && lo.size() <= 7) return true;
+    if (lo.rfind(L"tr", 0) == 0 && lo.size() <= 7) return true;
+    return false;
+}
+
+static bool looksLikeCpuModel(const S& s) {
+    if (s.size() < 3 || s.size() > 90) return false;
+    S lo = lower(s);
+    bool hasDigit = any_of(s.begin(), s.end(), [](wchar_t c) { return iswdigit(c) != 0; });
+    if (!hasDigit) return false;
+    const wchar_t* kw[] = {
+        L"ryzen", L"core", L"pentium", L"celeron", L"athlon", L"xeon", L"epyc",
+        L"threadripper", L"phenom", L"sempron", L"fx-", L"processor", L"ultra"
+    };
+    for (auto k : kw) if (lo.find(k) != S::npos) return true;
+    return false;
+}
+
+static void parseSocketRecordsFromText(const S& raw, vector<tuple<S, S, S, int>>& outRecords) {
+    wistringstream ss(raw);
+    S line;
+    while (getline(ss, line)) {
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        line = trim(line);
+        if (line.empty() || line[0] == L'#') continue;
+
+        wchar_t delim = L'\0';
+        for (wchar_t d : {L'\t', L'|', L';', L','}) {
+            if (line.find(d) != S::npos) { delim = d; break; }
+        }
+        if (delim == L'\0') continue;
+
+        vector<S> cols;
+        size_t a = 0;
+        while (true) {
+            size_t b = line.find(delim, a);
+            S cell = trim(line.substr(a, b == S::npos ? S::npos : b - a));
+            if (cell.size() >= 2 && cell.front() == L'"' && cell.back() == L'"')
+                cell = trim(cell.substr(1, cell.size() - 2));
+            cols.push_back(cell);
+            if (b == S::npos) break;
+            a = b + 1;
+        }
+        if (cols.size() < 2) continue;
+
+        S model, sock;
+        int yr = 2025;
+        for (size_t i = 0; i < cols.size(); i++) {
+            if (model.empty() && looksLikeCpuModel(cols[i])) model = cols[i];
+            else if (sock.empty() && looksLikeSocket(cols[i])) sock = normalizeSocketLabel(cols[i]);
+            else if (cols[i].size() == 4 && all_of(cols[i].begin(), cols[i].end(), [](wchar_t c) { return iswdigit(c) != 0; })) {
+                int y = _wtoi(cols[i].c_str());
+                if (y >= 2000 && y <= 2030) yr = y;
+            }
+        }
+        if (model.empty() && cols.size() >= 2) {
+            if (looksLikeSocket(cols[1])) { model = cols[0]; sock = normalizeSocketLabel(cols[1]); }
+            else if (looksLikeSocket(cols[0])) { sock = normalizeSocketLabel(cols[0]); model = cols[1]; }
+        }
+        if (!model.empty() && !sock.empty() && looksLikeCpuModel(model)) {
+            S kn = normCpuKey(model);
+            if (!kn.empty()) outRecords.emplace_back(kn, clean(model), sock, yr);
+        }
+    }
+}
+
+SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
+    SocketWebUpdateResult res;
+    vector<S> urls = getSocketSourceUrls();
+    res.totalUrls = (int)urls.size();
+    vector<tuple<S, S, S, int>> collected;
+
+    for (size_t i = 0; i < urls.size(); i++) {
+        PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Обновление сокетов: загрузка " + to_wstring(i + 1) + L" / " + to_wstring(urls.size()) + L"..."));
+        PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)urls.size());
+
+        S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+               L"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; "
+               L"$u='" + escapePsSingleQuote(urls[i]) + L"'; "
+               L"try { "
+               L"  $resp = Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 25 -Headers @{'User-Agent'='Mozilla/5.0'}; "
+               L"  $html = [string]$resp.Content; "
+               L"  $rows = [regex]::Matches($html, '(?is)<tr[^>]*>(.*?)</tr>'); "
+               L"  foreach ($r in $rows) { "
+               L"    $cells = [regex]::Matches($r.Groups[1].Value, '(?is)<t[dh][^>]*>(.*?)</t[dh]>'); "
+               L"    if ($cells.Count -ge 2) { "
+               L"      $vals = foreach ($c in $cells) { "
+               L"        $txt = [regex]::Replace($c.Groups[1].Value, '(?is)<[^>]+>', ' '); "
+               L"        $txt = [System.Net.WebUtility]::HtmlDecode($txt) -replace '\\s+', ' '; "
+               L"        $txt.Trim() "
+               L"      }; "
+               L"      ($vals -join \"`t\") "
+               L"    } "
+               L"  } "
+               L"} catch { "
+               L"  Write-Output ('ERR:' + $_.Exception.Message); exit 1 "
+               L"}";
+        S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + ps + L"\"";
+        S out;
+        if (runHiddenCapture(cmd, 35000, CP_UTF8, out) && !out.empty()) {
+            size_t before = collected.size();
+            parseSocketRecordsFromText(out, collected);
+            if (collected.size() > before || out.find(L"\t") != S::npos)
+                res.fetchedUrls++;
+        }
+    }
+
+    PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)urls.size(), (LPARAM)urls.size());
+
+    if (!collected.empty() && gsdb) {
+        sockDbExec("BEGIN IMMEDIATE");
+        sqlite3_stmt* st = nullptr;
+        bool ok = false;
+        if (sqlite3_prepare_v2(gsdb,
+            "INSERT INTO cpu_sockets(cpu_norm, cpu_model, socket, year, source) VALUES(?1,?2,?3,?4,'web') "
+            "ON CONFLICT(cpu_norm) DO UPDATE SET "
+            "cpu_model = CASE WHEN excluded.cpu_model != '' THEN excluded.cpu_model ELSE cpu_sockets.cpu_model END, "
+            "socket = excluded.socket, "
+            "year = CASE WHEN excluded.year > cpu_sockets.year THEN excluded.year ELSE cpu_sockets.year END, "
+            "source = 'web'", -1, &st, nullptr) == SQLITE_OK) {
+            ok = true;
+            for (const auto& rec : collected) {
+                sqlite3_bind_text16(st, 1, get<0>(rec).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text16(st, 2, get<1>(rec).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text16(st, 3, get<2>(rec).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(st, 4, get<3>(rec));
+                if (sqlite3_step(st) != SQLITE_DONE) { ok = false; break; }
+                sqlite3_reset(st);
+            }
+            sqlite3_finalize(st);
+        }
+        sockDbExec(ok ? "COMMIT" : "ROLLBACK");
+        if (ok) res.upserted = (int)collected.size();
+    }
+
+    if (res.upserted > 0) {
+        res.summary = L"База сокетов обновлена из сети: обработано записей " + to_wstring(res.upserted) +
+                      L" (источников ответило: " + to_wstring(res.fetchedUrls) + L" из " + to_wstring(res.totalUrls) + L")";
+    } else if (res.fetchedUrls > 0) {
+        res.summary = L"Источники ответили (" + to_wstring(res.fetchedUrls) + L" из " + to_wstring(res.totalUrls) +
+                      L"), но новых пар процессор/сокет не распознано";
+    } else {
+        res.summary = L"Не удалось загрузить данные о сокетах из интернета (проверьте доступ в сеть или файл sockets_urls.txt)";
+    }
+    return res;
+}
+
 // ---------- база данных ПК (SQLite) ----------
 static const char* COLN[NF] = {"dept", "fio", "pos", "loc", "phone", "inv", "serial", "note", "name", "uptime", "cpu",
     "socket", "mb", "ramtype", "ramsize", "ramfreq", "ramslots", "diskcnt", "diskif", "diskmodel", "disksize", "gpu",
@@ -964,20 +1236,18 @@ Pc parseReport(const fs::path& path) {
 }
 
 // ---- сопоставление файла репорта report_<ИМЯ ПК>_<ГГГГ-ММ-ДД>_<ЧЧ-ММ-СС>.txt с компьютером из столбца «Имя ПК» ----
-// Имя ПК может содержать «_» и «-» (D421_216_5, cikt-kmf), поэтому от имени файла отрезается только суффикс с датой и временем.
 static bool digitsAt(const S& s, size_t a, size_t n) {
     if (a + n > s.size()) return false;
     for (size_t k = a; k < a + n; k++) if (!iswdigit(s[k])) return false;
     return true;
 }
-static bool hasDateTimeSuffix(const S& s) {          // ..._2026-12-03_11-27-13 (20 символов)
+static bool hasDateTimeSuffix(const S& s) {
     if (s.size() < 21) return false;
     size_t p = s.size() - 20;
     return s[p] == L'_' && digitsAt(s, p + 1, 4) && s[p + 5] == L'-' && digitsAt(s, p + 6, 2) && s[p + 8] == L'-' &&
            digitsAt(s, p + 9, 2) && s[p + 11] == L'_' && digitsAt(s, p + 12, 2) && s[p + 14] == L'-' &&
            digitsAt(s, p + 15, 2) && s[p + 17] == L'-' && digitsAt(s, p + 18, 2);
 }
-// Варианты имени ПК из имени файла (первым - самый вероятный)
 vector<S> pcNameCandidatesFromStem(const S& stem) {
     S s = trim(stem);
     while (!s.empty() && s[0] == L'\\') s.erase(0, 1);
@@ -989,8 +1259,7 @@ vector<S> pcNameCandidatesFromStem(const S& stem) {
         S t = trim(x);
         if (!t.empty() && find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
     };
-    if (hasDateTimeSuffix(s)) add(s.substr(0, s.size() - 20));         // стандартное имя файла: report_ИМЯ_дата_время
-    // запасные варианты для нестандартных имён: весь остаток и остаток без одного/двух хвостовых блоков из цифр и «-»
+    if (hasDateTimeSuffix(s)) add(s.substr(0, s.size() - 20));
     S cur = s;
     add(cur);
     for (int k = 0; k < 2; k++) {
@@ -1010,7 +1279,7 @@ S extractPcNameFromReportStem(const S& stem) {
     auto v = pcNameCandidatesFromStem(stem);
     return v.empty() ? S() : v[0];
 }
-static S shortHostName(const S& n) {                 // "evgen.kamaz.local" -> "evgen"
+static S shortHostName(const S& n) {
     S t = lower(trim(n));
     size_t d = t.find(L'.');
     return d == S::npos ? t : t.substr(0, d);
@@ -1018,13 +1287,11 @@ static S shortHostName(const S& n) {                 // "evgen.kamaz.local" -> "
 
 int matchExistingPcForReport(const fs::path& filePath, const Pc& parsed) {
     auto cands = pcNameCandidatesFromStem(filePath.stem().wstring());
-    S inReport = trim(parsed[F_NAME]);                                 // «Имя компьютера» из самого репорта - запасной вариант
+    S inReport = trim(parsed[F_NAME]);
     if (!inReport.empty() && find(cands.begin(), cands.end(), inReport) == cands.end()) cands.push_back(inReport);
 
-    // 1) точное совпадение (регистр не важен)
     for (auto& c : cands) { int idx = findByName(c); if (idx >= 0) return idx; }
 
-    // 2) без учёта регистра и знаков «_», «-», «.», пробелов (D421_216_5 = d421-216-5), если запись одна
     for (auto& c : cands) {
         S k = normKey(c);
         if (k.empty()) continue;
@@ -1033,20 +1300,18 @@ int matchExistingPcForReport(const fs::path& filePath, const Pc& parsed) {
         if (cnt == 1) return hit;
     }
 
-    // 3) короткое и полное имя (evgen и evgen.kamaz.local), если запись одна
     for (auto& c : cands) {
         S sc = shortHostName(c);
         if (sc.empty()) continue;
         int hit = -1, cnt = 0;
         for (size_t i = 0; i < db.size(); i++) {
             S dn = trim(db[i][F_NAME]);
-            if (dn.find(L'.') == S::npos && c.find(L'.') == S::npos) continue;       // без точек это уже проверено выше
+            if (dn.find(L'.') == S::npos && c.find(L'.') == S::npos) continue;
             if (shortHostName(dn) == sc) { hit = (int)i; cnt++; }
         }
         if (cnt == 1) return hit;
     }
 
-    // 4) файл, уже связанный с записью при прошлом импорте
     S fn = lower(parsed[F_FILE]);
     if (!fn.empty())
         for (size_t i = 0; i < db.size(); i++) if (lower(db[i][F_FILE]) == fn) return (int)i;
@@ -1076,79 +1341,13 @@ S importReports() {
     saveDb();
     S msg = L"Импорт: файлов " + to_wstring(files) + L", обновлено " + to_wstring(upd) +
             L", без ПК в базе " + to_wstring(skippedNoPc);
-    if (!unmatched.empty()) {                                  // какие имена из файлов не нашлись в столбце «Имя ПК»
+    if (!unmatched.empty()) {
         msg += L" (";
         for (size_t k = 0; k < unmatched.size(); k++) msg += (k ? L", " : L"") + unmatched[k];
         if (skippedNoPc > (int)unmatched.size()) msg += L", ...";
         msg += L")";
     }
     return msg;
-}
-
-// ---------- скрытый запуск консольной утилиты и захват вывода ----------
-bool validHost(const S& h) {
-    if (h.empty()) return false;
-    for (wchar_t c : h) if (!(iswalnum(c) || c == L'.' || c == L'-' || c == L'_')) return false;
-    return true;
-}
-
-bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText) {
-    outText.clear();
-    HANDLE rd = 0, wr = 0, nul = 0;
-    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, 0);
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
-    PROCESS_INFORMATION pi{};
-    vector<wchar_t> c(cmdline.begin(), cmdline.end());
-    c.push_back(0);
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl{};
-    jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof jl);
-    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    string raw;
-    DWORD exitCode = 1;
-    if (ok) {
-        AssignProcessToJobObject(job, pi.hProcess);
-        ResumeThread(pi.hThread);
-        auto drain = [&]() {
-            DWORD av = 0;
-            char buf[2048];
-            while (PeekNamedPipe(rd, 0, 0, 0, &av, 0) && av > 0) {
-                DWORD n = 0;
-                if (!ReadFile(rd, buf, min<DWORD>(av, sizeof buf), &n, 0) || !n) break;
-                raw.append(buf, n);
-            }
-        };
-        DWORD t0 = GetTickCount();
-        for (;;) {
-            drain();
-            if (WaitForSingleObject(pi.hProcess, 80) == WAIT_OBJECT_0) break;
-            if (GetTickCount() - t0 > timeoutMs) { TerminateJobObject(job, 1); break; }
-        }
-        drain();
-        GetExitCodeProcess(pi.hProcess, &exitCode);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-    CloseHandle(job);
-    CloseHandle(rd);
-    if (nul) CloseHandle(nul);
-    if (!raw.empty()) {
-        int n = MultiByteToWideChar(outCp, 0, raw.data(), (int)raw.size(), 0, 0);
-        if (n > 0) {
-            outText.resize(n);
-            MultiByteToWideChar(outCp, 0, raw.data(), (int)raw.size(), &outText[0], n);
-        }
-    }
-    return ok && exitCode == 0;
 }
 
 // ---------- интеграция со скриптом AD (ad_lookup.ps1) ----------
@@ -1174,6 +1373,29 @@ map<S, S> parseAdKeyValueOutput(const S& raw, const wchar_t* endMarker) {
         if (!k.empty() && !v.empty()) kv[k] = v;
     }
     return kv;
+}
+
+static S extractDepartmentFromAdKv(const map<S, S>& userKv) {
+    S deptName;
+    for (const wchar_t* key : {L"Отдел", L"Department", L"Подразделение"}) {
+        auto it = userKv.find(key);
+        if (it != userKv.end() && !trim(it->second).empty()) {
+            deptName = trim(it->second);
+            break;
+        }
+    }
+    S divCode;
+    for (const wchar_t* key : {L"Код подр.", L"Код подразделения", L"DepartmentCode"}) {
+        auto it = userKv.find(key);
+        if (it != userKv.end() && !trim(it->second).empty()) {
+            divCode = trim(it->second);
+            break;
+        }
+    }
+    if (!deptName.empty() && !divCode.empty()) return deptName + L", " + divCode;
+    if (!deptName.empty()) return deptName;
+    if (!divCode.empty()) return divCode;
+    return L"";
 }
 
 void enrichPcFromAd(Pc& p, S& statusNote) {
@@ -1231,11 +1453,8 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
     if (userKv.count(L"Телефон")) p[F_PHONE] = userKv[L"Телефон"];
     if (userKv.count(L"Расположение")) p[F_LOC] = userKv[L"Расположение"];
 
-    S divCode = userKv.count(L"Код подр.") ? trim(userKv[L"Код подр."]) : L"";
-    S orgName = userKv.count(L"Организация") ? trim(userKv[L"Организация"]) : L"";
-    if (!divCode.empty() && !orgName.empty()) p[F_DEPT] = divCode + L", " + orgName;
-    else if (!divCode.empty()) p[F_DEPT] = divCode;
-    else if (!orgName.empty()) p[F_DEPT] = orgName;
+    S deptVal = extractDepartmentFromAdKv(userKv);
+    if (!deptVal.empty()) p[F_DEPT] = deptVal;
 
     statusNote = L" (данные AD заполнены по пользователю: " + userName + L")";
 }
@@ -1532,12 +1751,12 @@ S queryPcUptime(const S& pcName) {
 
 // ---------- GUI ----------
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
-       ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_SEARCH, ID_LIST,
-       ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT, ID_EDIT0 = 200 };
+       ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_UPD_SOCKETS,
+       ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT, ID_EDIT0 = 200 };
 enum { ID_TIMER_PERIODIC_PING = 901 };
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
            WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_LOG = WM_APP + 5, WM_STATUS = WM_APP + 6,
-           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8;
+           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9;
 const int ID_LOGSTOP = 301, ID_LOGCLOSE = 302, ID_LOGCLEAR = 303, ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
           ID_COPY_ROW = 403, ID_COPY_CELL = 404, ID_OPEN_REPORT = 405;
 
@@ -1547,7 +1766,7 @@ static const wchar_t* EDL[9] = {L"Подразделение, код:", L"Ф.И.
 
 HWND hMain, hList, hReports, hScript, hSearch, hInfo, hStatus, hEd[9], lblEd[9];
 HWND lblRep, lblScr, lblSearch, grpEdit, grpInfo, chkConsole, lblHint, hProg;
-HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnSave, btnAdd, btnDel;
+HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnSave, btnAdd, btnDel;
 HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
 int sortCol = 0;
@@ -1568,7 +1787,6 @@ bool isInQuietNightWindow() {
     time_t now = time(nullptr);
     tm* tmv = localtime(&now);
     if (!tmv) return false;
-    // Запрет с 17:00 до 07:00 следующих суток: часы 17..23 и 0..6
     return (tmv->tm_hour >= 17) || (tmv->tm_hour < 7);
 }
 
@@ -1608,7 +1826,7 @@ void setProgress(size_t pos, size_t mx) {
 }
 void setBusy(bool b) {
     busy = b;
-    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnAdd, btnDel})
+    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnAdd, btnDel})
         EnableWindow(h, !b);
     ShowWindow(hProg, b ? SW_SHOW : SW_HIDE);
     if (b) setProgress(0, 1);
@@ -1718,15 +1936,16 @@ void layout(int w, int h) {
     MoveWindow(hScript, ex, 42, ew, 24, TRUE);
     MoveWindow(btnBrScr, w - m - btnW, 41, btnW, 26, TRUE);
 
-    MoveWindow(btnRunSel, 10, 76, 155, 28, TRUE);
-    MoveWindow(btnRunAll, 170, 76, 115, 28, TRUE);
-    MoveWindow(btnImport, 290, 76, 120, 28, TRUE);
-    MoveWindow(btnPingSel, 415, 76, 110, 28, TRUE);
-    MoveWindow(btnPingAll, 530, 76, 85, 28, TRUE);
-    MoveWindow(btnUptimeSel, 620, 76, 125, 28, TRUE);
-    MoveWindow(btnAdLookup, 750, 76, 165, 28, TRUE);
-    MoveWindow(btnImportFile, 920, 76, 175, 28, TRUE);
-    MoveWindow(btnExport, 1100, 76, 105, 28, TRUE);
+    MoveWindow(btnRunSel, 10, 76, 145, 28, TRUE);
+    MoveWindow(btnRunAll, 160, 76, 110, 28, TRUE);
+    MoveWindow(btnImport, 275, 76, 115, 28, TRUE);
+    MoveWindow(btnPingSel, 395, 76, 105, 28, TRUE);
+    MoveWindow(btnPingAll, 505, 76, 80, 28, TRUE);
+    MoveWindow(btnUptimeSel, 590, 76, 120, 28, TRUE);
+    MoveWindow(btnAdLookup, 715, 76, 155, 28, TRUE);
+    MoveWindow(btnImportFile, 875, 76, 160, 28, TRUE);
+    MoveWindow(btnExport, 1040, 76, 95, 28, TRUE);
+    MoveWindow(btnUpdSockets, 1140, 76, 135, 28, TRUE);
 
     MoveWindow(lblSearch, m, 114, 48, 20, TRUE);
     MoveWindow(hSearch, 60, 110, 300, 24, TRUE);
@@ -2026,6 +2245,10 @@ void uptimeWorker(HWND hw, vector<S> names) {
     for (auto& t : th) t.join();
     PostMessageW(hw, WM_UPTIME_DONE, 0, (LPARAM)out);
 }
+void socketsUpdateWorker(HWND hw) {
+    auto* res = new SocketWebUpdateResult(updateSocketsFromWeb(hw));
+    PostMessageW(hw, WM_SOCKETS_DONE, 0, (LPARAM)res);
+}
 
 void startReport(const vector<S>& hosts) {
     syncCfg();
@@ -2062,6 +2285,13 @@ void doImport() {
     S msg = importReports();
     refreshList();
     setStatus(msg);
+}
+void doUpdateSockets() {
+    if (busy) return;
+    setBusy(true);
+    setStatus(L"Обновление базы сокетов sockets.sqlite3 из интернета...");
+    setProgress(0, 1);
+    thread(socketsUpdateWorker, hMain).detach();
 }
 void startPingWithOptions(const vector<S>& names, const vector<S>& ips, bool chainUptime, bool silent) {
     if (names.empty()) return;
@@ -2435,6 +2665,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         btnAdLookup = mkBtn(L"Запросить данные из AD", ID_AD_LOOKUP);
         btnExport = mkBtn(L"Экспорт...", ID_EXPORT);
         btnImportFile = mkBtn(L"Импорт (xlsx/xls/csv/txt)...", ID_IMPORT_FILE);
+        btnUpdSockets = mkBtn(L"Обновить сокеты", ID_UPD_SOCKETS);
         chkConsole = mk(L"BUTTON", L"Репорт в окне консоли", BS_AUTOCHECKBOX | WS_TABSTOP, ID_CONSOLE);
         lblSearch = mkLbl(L"Поиск:");
         hSearch = mkEdit(ID_SEARCH);
@@ -2486,7 +2717,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_GETMINMAXINFO: {
         auto* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize.x = 1250;
+        mm->ptMinTrackSize.x = 1285;
         mm->ptMinTrackSize.y = 640;
         return 0;
     }
@@ -2516,6 +2747,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_AD_LOOKUP: doAdLookupForSelected(); break;
         case ID_EXPORT: doExport(); break;
         case ID_IMPORT_FILE: doImportFile(); break;
+        case ID_UPD_SOCKETS: doUpdateSockets(); break;
         case ID_COPY_CELL: {
             HWND f = GetFocus();
             if (f && f != hList) SendMessageW(f, WM_COPY, 0, 0); else doCopyCell();
@@ -2655,6 +2887,15 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         setStatus(L"Ping и время работы ПК обновлены: " + to_wstring(total));
         return 0;
     }
+    case WM_SOCKETS_DONE: {
+        auto* r = (SocketWebUpdateResult*)lp;
+        reloadSocketCache();
+        setBusy(false);
+        setStatus(r->summary);
+        info(r->summary);
+        delete r;
+        return 0;
+    }
     case WM_LOG: {
         auto* t = (S*)lp;
         appendLog(*t);
@@ -2757,7 +2998,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     RegisterClassW(&wc);
 
     int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 1320, h = 760;
-    if (cfg.winW >= 1250 && cfg.winH >= 640) {
+    if (cfg.winW >= 1285 && cfg.winH >= 640) {
         w = cfg.winW; h = cfg.winH;
         RECT rc = {cfg.winX, cfg.winY, cfg.winX + cfg.winW, cfg.winY + cfg.winH};
         if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) { x = cfg.winX; y = cfg.winY; }
