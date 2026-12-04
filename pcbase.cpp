@@ -294,7 +294,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"LGA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -2059,7 +2059,7 @@ static const wchar_t* EDL[9] = {L"Подразделение, код:", L"Ф.И.
                                 L"Телефон:", L"Инвентарный №:", L"Серийный №:", L"Примечание:", L"Имя ПК:"};
 
 struct MultiFilterState {
-    int colField = -1; // -1 означает пустой параметр по умолчанию
+    int colField = -1;
     set<S> checkedValues;
 };
 
@@ -2218,7 +2218,7 @@ void updateFilterBtnTexts() {
 
 void populateColumnCombo(HWND hCb, int activeField) {
     SendMessageW(hCb, CB_RESETCONTENT, 0, 0);
-    SendMessageW(hCb, CB_ADDSTRING, 0, (LPARAM)L""); // индекс 0 — пустой параметр по умолчанию
+    SendMessageW(hCb, CB_ADDSTRING, 0, (LPARAM)L"");
     int sel = 0;
     for (int f = 0; f < NF; f++) {
         int idx = (int)SendMessageW(hCb, CB_ADDSTRING, 0, (LPARAM)LBL[f]);
