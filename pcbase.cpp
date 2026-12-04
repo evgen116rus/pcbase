@@ -267,7 +267,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -814,7 +814,7 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
         PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)urls.size());
         appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] Запрос URL: " + urls[i]);
 
-        S ps = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        S ps = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
                L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } "
                L"$u='" + escapePsSingleQuote(urls[i]) + L"'; "
                L"try { "
@@ -1535,7 +1535,7 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
     if (cleanComp.empty()) return;
 
     S compQuery = L"\\\\" + cleanComp;
-    S psComp = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
+    S psComp = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
                escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode Computer -Query '" +
                escapePsSingleQuote(compQuery) + L"' -AsKeyValue";
     S cmdComp = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psComp);
@@ -1558,7 +1558,7 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
         return;
     }
 
-    S psUser = L"[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
+    S psUser = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
                escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode User -Query '" +
                escapePsSingleQuote(userName) + L"' -AsKeyValue";
     S cmdUser = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psUser);
@@ -1635,7 +1635,8 @@ bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& e
     if (!GetTempPathW(MAX_PATH, tmpDir)) { errMsg = L"Не удалось получить временную папку."; return false; }
     outCsvPath = fs::path(tmpDir) / (L"pcbase_imp_" + to_wstring(GetTickCount()) + L".csv");
 
-    S ps = L"$src='" + escapePsSingleQuote(fs::absolute(excelPath).wstring()) + L"'; "
+    S ps = L"$ProgressPreference='SilentlyContinue'; "
+           L"$src='" + escapePsSingleQuote(fs::absolute(excelPath).wstring()) + L"'; "
            L"$dst='" + escapePsSingleQuote(outCsvPath.wstring()) + L"'; "
            L"$xl=$null; $wb=$null; "
            L"try { "
@@ -1684,7 +1685,8 @@ bool exportToExcelFile(const fs::path& destPath, S& errMsg) {
     S ext = lower(destPath.extension().wstring());
     int fmt = (ext == L".xls") ? 56 : 51;
 
-    S ps = L"$csv='" + escapePsSingleQuote(fs::absolute(tmpCsv).wstring()) + L"'; "
+    S ps = L"$ProgressPreference='SilentlyContinue'; "
+           L"$csv='" + escapePsSingleQuote(fs::absolute(tmpCsv).wstring()) + L"'; "
            L"$dst='" + escapePsSingleQuote(fs::absolute(destPath).wstring()) + L"'; "
            L"$fmt=" + to_wstring(fmt) + L"; "
            L"$xl=$null; $wb=$null; "
@@ -1829,20 +1831,52 @@ bool parseBootDateTime(const S& s, tm& outTm) {
     return true;
 }
 
+static S extractCleanUptime(const S& raw) {
+    // Ищем строго формат "<N> дн. HH:MM:SS", чтобы отсекать любые CLIXML / XML / ошибки
+    for (size_t i = 0; i < raw.size(); i++) {
+        if (!iswdigit(raw[i])) continue;
+        size_t p = i;
+        while (p < raw.size() && iswdigit(raw[p])) p++;
+        const wchar_t* tag = L" дн. ";
+        size_t tagLen = wcslen(tag);
+        if (p + tagLen + 8 <= raw.size() && raw.compare(p, tagLen, tag) == 0) {
+            size_t tStart = p + tagLen;
+            bool okTime = true;
+            for (size_t k = 0; k < 8; k++) {
+                wchar_t ch = raw[tStart + k];
+                if (k == 2 || k == 5) {
+                    if (ch != L':') { okTime = false; break; }
+                } else {
+                    if (!iswdigit(ch)) { okTime = false; break; }
+                }
+            }
+            if (okTime) {
+                size_t endPos = tStart + 8;
+                if (endPos == raw.size() || !iswalnum(raw[endPos])) {
+                    return raw.substr(i, endPos - i);
+                }
+            }
+        }
+    }
+    return L"";
+}
+
 S queryPcUptime(const S& pcName) {
     S host = trim(pcName);
     while (!host.empty() && host[0] == L'\\') host.erase(0, 1);
     if (!validHost(host)) return L"ошибка: неверное имя";
 
-    S psScript = L"$remotePC='" + escapePsSingleQuote(host) + L"'; "
-                 L"$u=(Get-Date)-(Get-CimInstance Win32_OperatingSystem -ComputerName $remotePC -ErrorAction Stop).LastBootupTime; "
-                 L"'{0} дн. {1:D2}:{2:D2}:{3:D2}' -f $u.Days,$u.Hours,$u.Minutes,$u.Seconds";
+    S psScript = L"$ProgressPreference='SilentlyContinue'; "
+                 L"$ErrorActionPreference='Stop'; "
+                 L"$remotePC='" + escapePsSingleQuote(host) + L"'; "
+                 L"$os=Get-CimInstance Win32_OperatingSystem -ComputerName $remotePC; "
+                 L"$u=(Get-Date)-$os.LastBootupTime; "
+                 L"[Console]::Write(('{0} дн. {1:D2}:{2:D2}:{3:D2}' -f $u.Days,$u.Hours,$u.Minutes,$u.Seconds))";
     S psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psScript);
     S out;
     if (runHiddenCapture(psCmd, 20000, CP_UTF8, out)) {
-        S res = clean(out);
-        if (!res.empty() && lower(res).find(L"error") == S::npos && lower(res).find(L"exception") == S::npos)
-            return res;
+        S up = extractCleanUptime(out);
+        if (!up.empty()) return up;
     }
 
     S sysCmd = L"systeminfo.exe /s " + host;
@@ -1863,7 +1897,8 @@ S queryPcUptime(const S& pcName) {
                         if (tBoot != (time_t)-1 && tNow >= tBoot)
                             return formatUptimeSeconds((long long)difftime(tNow, tBoot));
                     }
-                    if (!val.empty()) return L"загружен: " + val;
+                    if (!val.empty() && val.find(L'<') == S::npos && val.find(L'#') == S::npos)
+                        return L"загружен: " + clean(val);
                 }
             }
         }
