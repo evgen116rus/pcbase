@@ -2614,26 +2614,29 @@ void layout(int w, int h) {
     int py = listY + listH + 6;
     MoveWindow(grpEdit, m, py, 780, panelH, TRUE);
 
+    const int edW = 232;                 // одна ширина для полей обеих колонок
+    const int lx = 20, ex1 = 168;        // левая колонка: подпись, поле
+    const int rx = 420, ex2 = 536;       // правая колонка: подпись, поле
     for (int i = 0; i < 4; i++) {
         int y = py + 22 + i * 28;
-        MoveWindow(lblEd[i], 20, y + 3, 145, 20, TRUE);
-        MoveWindow(hEd[i], 168, y, 205, 24, TRUE);
+        MoveWindow(lblEd[i], lx, y + 3, 145, 20, TRUE);
+        MoveWindow(hEd[i], ex1, y, edW, 24, TRUE);
     }
     for (int i = 4; i < 7; i++) {
         int row = i - 4;
         int y = py + 22 + row * 28;
-        MoveWindow(lblEd[i], 388, y + 3, 112, 20, TRUE);
-        MoveWindow(hEd[i], 504, y, 260, 24, TRUE);
+        MoveWindow(lblEd[i], rx, y + 3, 112, 20, TRUE);
+        MoveWindow(hEd[i], ex2, y, edW, 24, TRUE);
     }
     int btnY = py + 174;
     int noteY = py + 22 + 3 * 28;
-    MoveWindow(lblEd[7], 388, noteY + 3, 112, 20, TRUE);
-    MoveWindow(hEd[7], 504, noteY, 260, (btnY + 28) - noteY, TRUE);
+    MoveWindow(lblEd[7], rx, noteY + 3, 112, 20, TRUE);
+    MoveWindow(hEd[7], ex2, noteY, edW, (btnY + 28) - noteY, TRUE);
 
     // «Имя ПК» - в левой колонке, пятой строкой под «Местоположение»
     int nameY = py + 22 + 4 * 28;
-    MoveWindow(lblEd[8], 20, nameY + 3, 145, 20, TRUE);
-    MoveWindow(hEd[8], 168, nameY, 205, 24, TRUE);
+    MoveWindow(lblEd[8], lx, nameY + 3, 145, 20, TRUE);
+    MoveWindow(hEd[8], ex1, nameY, edW, 24, TRUE);
 
     MoveWindow(btnSave, 20, btnY, 115, 28, TRUE);
     MoveWindow(btnAdd, 142, btnY, 115, 28, TRUE);
