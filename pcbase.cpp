@@ -294,7 +294,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"GA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -1189,16 +1189,13 @@ S resolveIface(const S& fromSummary, const S& model, const map<S, S>& ata, const
     return guessIface(model);
 }
 
-// Определение HDD / SSD по всем возможным местам из репорта AIDA64
 static S classifyHddOrSsd(const S& text) {
     S lo = lower(text);
     if (lo.empty()) return L"";
-    // Явные признаки SSD / NVMe / Flash
     if (lo.find(L"ssd") != S::npos || lo.find(L"nvme") != S::npos ||
         lo.find(L"solid state") != S::npos || lo.find(L"твердотельн") != S::npos ||
         lo.find(L"non-rotational") != S::npos || lo.find(L"0 rpm") != S::npos)
         return L"SSD";
-    // Явные признаки HDD / вращающихся дисков / оборотов шпинделя
     if (lo.find(L"hdd") != S::npos || lo.find(L"hard disk") != S::npos ||
         lo.find(L"жесткий диск") != S::npos || lo.find(L"жёсткий диск") != S::npos ||
         lo.find(L"rpm") != S::npos || lo.find(L"об/мин") != S::npos ||
@@ -1319,7 +1316,6 @@ Pc parseReport(const fs::path& path) {
             continue;
         }
 
-        // Поиск в ASPI
         if (sect == L"ASPI") {
             auto f = splitGaps(t);
             for (size_t k = 0; k + 2 < f.size(); k++) {
@@ -1342,7 +1338,6 @@ Pc parseReport(const fs::path& path) {
         size_t g = l2.find(L'\t'), g2 = l2.find(L"  ");
         if (g == S::npos || (g2 != S::npos && g2 < g)) g = g2;
         if (g == S::npos) {
-            // Строка без разделителя в разделах дисков/хранилища/SMART/устройств
             if (has(sect, L"диск") || has(sect, L"storage") || has(sect, L"smart") ||
                 has(sect, L"nvme") || has(sect, L"устройств") || has(sect, L"ata")) {
                 S dt = classifyHddOrSsd(l2);
@@ -1366,7 +1361,6 @@ Pc parseReport(const fs::path& path) {
             if (K(L"Операционная система") && r[F_OS].empty()) r[F_OS] = val;
             else if (K(L"Тип ЦП") && r[F_CPU].empty()) r[F_CPU] = trim(val.substr(0, val.find(L',')));
             else if (K(L"Системная плата") && r[F_MB].empty()) r[F_MB] = val;
-            // F_IP намеренно не берётся из репорта — берётся только по результатам ping
             else if (K(L"Системная память") && r[F_RAMSIZE].empty()) {
                 S n, d; splitParen(val, n, d);
                 r[F_RAMSIZE] = ramGb(n);
@@ -1418,7 +1412,6 @@ Pc parseReport(const fs::path& path) {
             }
         }
 
-        // Дополнительный сбор признаков HDD/SSD по любым дисковым/хранилищным секциям и полям
         if (has(sect, L"диск") || has(sect, L"storage") || has(sect, L"smart") ||
             has(sect, L"nvme") || has(key, L"диск") || has(key, L"накопител") ||
             has(key, L"тип устройства") || has(key, L"форм-фактор") || has(key, L"интерфейс")) {
@@ -2067,7 +2060,7 @@ static const wchar_t* EDL[9] = {L"Подразделение, код:", L"Ф.И.
 
 struct MultiFilterState {
     int colField = F_CPU;
-    set<S> checkedValues; // храним lower-версии выбранных значений; пусто = фильтр не ограничивает
+    set<S> checkedValues;
 };
 
 HWND hMain, hList, hReports, hScript, hSearch, hInfo, hStatus, hEd[9], lblEd[9];
@@ -2076,9 +2069,11 @@ HWND hFltCol[3], hFltBtn[3], btnFltReset;
 HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnSave, btnAdd, btnDel;
 HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
-int sortCol = 0; // По умолчанию сортировка по столбцу «№» (индекс 0 в таблице)
+int sortCol = 0;
 vector<int> view;
 int lastCol = 1;
+
+static void refreshList();
 
 MultiFilterState gFilters[3] = {
     {F_CPU, {}},
@@ -2225,7 +2220,6 @@ static bool rowMatchesSingleFilter(const Pc& p, const MultiFilterState& st) {
     S v = trim(p[st.colField]);
     S key = v.empty() ? L"(пусто)" : lower(v);
     if (st.checkedValues.count(key) > 0) return true;
-    // Если в ячейке перечислены значения через "; " (например, "SSD; HDD"), проверяем каждый элемент
     if (!v.empty() && v.find(L';') != S::npos) {
         for (const auto& part : splitBy(v, L';')) {
             if (!part.empty() && st.checkedValues.count(lower(part)) > 0) return true;
@@ -2344,7 +2338,7 @@ void openFilterChecklistPopup(int filterIdx) {
     refreshList();
 }
 
-void refreshList() {
+static void refreshList() {
     S q = lower(trim(getText(hSearch)));
     vector<S> keep;
     for (int r : selectedRows())
@@ -2364,7 +2358,6 @@ void refreshList() {
         view.push_back((int)i);
     }
 
-    // sortCol == 0 -> столбец «№» (порядковый номер по умолчанию)
     if (sortCol == 0) {
         stable_sort(view.begin(), view.end(), [&](int a, int b) {
             return sortAsc ? (a < b) : (a > b);
@@ -2396,7 +2389,6 @@ void refreshList() {
     }
     SendMessageW(hList, WM_SETREDRAW, TRUE, 0);
 
-    // Восстанавливаем позицию прокрутки, чтобы при добавлении/обновлении список не улетал к первой строке
     if (!view.empty() && prevTop > 0) {
         int targetTop = min<int>(prevTop, (int)view.size() - 1);
         int curTop = ListView_GetTopIndex(hList);
@@ -2456,7 +2448,6 @@ void layout(int w, int h) {
     MoveWindow(btnExport, 1040, 74, 95, 26, TRUE);
     MoveWindow(btnUpdSockets, 1140, 74, 135, 26, TRUE);
 
-    // Строка поиска + 3 фильтра с раскрывающимися списками галочек
     MoveWindow(lblSearch, m, 108, 45, 20, TRUE);
     MoveWindow(hSearch, 56, 105, 165, 23, TRUE);
 
@@ -3115,7 +3106,6 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(hList, WM_SETFONT, (WPARAM)gFont, TRUE);
         ListView_SetExtendedListViewStyle(hList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
 
-        // Столбец 0 — «№» по порядку, по умолчанию активна сортировка по нему
         {
             LVCOLUMNW c0{};
             c0.mask = LVCF_TEXT | LVCF_WIDTH;
