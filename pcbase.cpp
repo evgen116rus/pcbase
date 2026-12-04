@@ -2201,16 +2201,34 @@ static vector<S> collectDistinctColumnValues(int fieldIdx) {
     set<S> uniqueLower;
     vector<S> vals;
     bool hasEmpty = false;
+
+    if (fieldIdx == F_DISKTYPE) {
+        for (const wchar_t* stdType : {L"HDD", L"SSD"}) {
+            S lo = lower(stdType);
+            if (uniqueLower.insert(lo).second) vals.push_back(stdType);
+        }
+    }
+
     for (const auto& p : db) {
         S v = trim(p[fieldIdx]);
         if (v.empty()) {
             hasEmpty = true;
             continue;
         }
+        if (fieldIdx == F_DISKTYPE && v.find(L';') != S::npos) {
+            for (const auto& part : splitBy(v, L';')) {
+                S pt = trim(part);
+                if (!pt.empty() && uniqueLower.insert(lower(pt)).second) vals.push_back(pt);
+            }
+            continue;
+        }
         S lo = lower(v);
         if (uniqueLower.insert(lo).second) vals.push_back(v);
     }
-    sort(vals.begin(), vals.end(), [](const S& a, const S& b) { return lower(a) < lower(b); });
+
+    if (fieldIdx != F_DISKTYPE) {
+        sort(vals.begin(), vals.end(), [](const S& a, const S& b) { return lower(a) < lower(b); });
+    }
     if (hasEmpty) vals.push_back(L"(Пусто)");
     return vals;
 }
@@ -2254,7 +2272,7 @@ LRESULT CALLBACK ChecklistPopupProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             S key = lower(disp);
             HWND hChk = CreateWindowExW(0, L"BUTTON", disp.c_str(),
                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_MULTILINE,
-                                      10, y, 265, 22, hw, (HMENU)(INT_PTR)(ID_CHK_BASE + i),
+                                      10, y, 260, 22, hw, (HMENU)(INT_PTR)(ID_CHK_BASE + i),
                                       GetModuleHandleW(0), 0);
             SendMessageW(hChk, WM_SETFONT, (WPARAM)gFont, TRUE);
             if (ctx->tempSelected.count(key) > 0) SendMessageW(hChk, BM_SETCHECK, BST_CHECKED, 0);
@@ -2319,13 +2337,13 @@ void openFilterChecklistPopup(int filterIdx) {
 
     RECT btnRc{};
     GetWindowRect(hFltBtn[filterIdx], &btnRc);
-    int w = 290;
+    int w = 295;
     int rows = (int)ctx.allDisplayVals.size();
-    int h = min<int>(380, max<int>(90, 44 + rows * 24));
+    int h = min<int>(420, max<int>(90, 44 + rows * 24));
 
     HWND pop = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CLIENTEDGE,
                              L"PcBaseFilterPopup", L"",
-                             WS_POPUP | WS_VISIBLE,
+                             WS_POPUP | WS_VISIBLE | WS_VSCROLL,
                              btnRc.left, btnRc.bottom + 2, w, h,
                              hMain, nullptr, GetModuleHandleW(0), &ctx);
     SetFocus(pop);
