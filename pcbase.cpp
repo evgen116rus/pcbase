@@ -3018,7 +3018,7 @@ void doAdd() {
     saveDb();
 
     refreshList();
-    selectByName(n, false);
+    selectByName(n, true);
     setStatus(L"Добавлен: " + n + adNote + L". Проверяется ping...");
     startPingWithOptions({n}, true, false);
 }
