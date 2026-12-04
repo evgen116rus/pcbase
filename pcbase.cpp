@@ -3231,9 +3231,9 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         hSearch = mkEdit(ID_SEARCH);
 
         for (int i = 0; i < 3; i++) {
-            hFltCol[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, ID_FLT_COL1 + i);
+            hFltCol[i] = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, ID_FLT_COL1 + i * 2);
             populateColumnCombo(hFltCol[i], gFilters[i].colField);
-            hFltBtn[i] = mkBtn(formatFilterBtnLabel(i).c_str(), ID_FLT_BTN1 + i);
+            hFltBtn[i] = mkBtn(formatFilterBtnLabel(i).c_str(), ID_FLT_BTN1 + i * 2);
         }
         btnFltReset = mkBtn(L"Сброс", ID_FLT_RESET);
 
@@ -3300,7 +3300,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_SEARCH) { if (code == EN_CHANGE && !inRefresh) refreshList(); return 0; }
         if (id == ID_FLT_COL1 || id == ID_FLT_COL2 || id == ID_FLT_COL3) {
             if (code == CBN_SELCHANGE) {
-                int fIdx = id - ID_FLT_COL1;
+                int fIdx = (id - ID_FLT_COL1) / 2;
                 int sel = (int)SendMessageW(hFltCol[fIdx], CB_GETCURSEL, 0, 0);
                 int newField = (sel >= 1 && sel <= NF) ? (sel - 1) : -1;
                 if (gFilters[fIdx].colField != newField) {
@@ -3313,7 +3313,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == ID_FLT_BTN1 || id == ID_FLT_BTN2 || id == ID_FLT_BTN3) {
-            if (code == BN_CLICKED) openFilterChecklistPopup(id - ID_FLT_BTN1);
+            if (code == BN_CLICKED) openFilterChecklistPopup((id - ID_FLT_BTN1) / 2);
             return 0;
         }
         if (id == ID_FLT_RESET && code == BN_CLICKED) {
