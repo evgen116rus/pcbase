@@ -294,7 +294,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -2059,7 +2059,7 @@ static const wchar_t* EDL[9] = {L"Подразделение, код:", L"Ф.И.
                                 L"Телефон:", L"Инвентарный №:", L"Серийный №:", L"Примечание:", L"Имя ПК:"};
 
 struct MultiFilterState {
-    int colField = F_CPU;
+    int colField = -1; // -1 означает пустой параметр по умолчанию
     set<S> checkedValues;
 };
 
@@ -2076,9 +2076,9 @@ int lastCol = 1;
 static void refreshList();
 
 MultiFilterState gFilters[3] = {
-    {F_CPU, {}},
-    {F_DISKTYPE, {}},
-    {F_OSBUILD, {}}
+    {-1, {}},
+    {-1, {}},
+    {-1, {}}
 };
 
 bool chainUptimeAfterPing = false;
@@ -2169,7 +2169,7 @@ void onSelect() {
 // ---- выпадающий чекбокс-список для фильтрации по выбранному столбцу ----
 struct ChecklistPopupCtx {
     int filterIdx = 0;
-    int fieldIdx = 0;
+    int fieldIdx = -1;
     vector<S> allDisplayVals;
     vector<HWND> checks;
     set<S> tempSelected;
@@ -2182,8 +2182,30 @@ struct ChecklistPopupCtx {
     HWND hwnd = nullptr;
 };
 
+static WNDPROC gOrigCheckProc = nullptr;
+
+LRESULT CALLBACK PopupCheckSubclassProc(HWND hc, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_MOUSEWHEEL) {
+        HWND parent = GetParent(hc);
+        if (parent) {
+            SendMessageW(parent, WM_MOUSEWHEEL, wp, lp);
+            return 0;
+        }
+    }
+    if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
+        HWND parent = GetParent(hc);
+        if (parent) {
+            SendMessageW(parent, WM_KEYDOWN, VK_ESCAPE, lp);
+            return 0;
+        }
+    }
+    return CallWindowProcW(gOrigCheckProc, hc, msg, wp, lp);
+}
+
 static S formatFilterBtnLabel(int idx) {
-    S colName = LBL[gFilters[idx].colField];
+    int f = gFilters[idx].colField;
+    if (f < 0 || f >= NF) return L"Значения: не выбран параметр";
+    S colName = LBL[f];
     if (gFilters[idx].checkedValues.empty()) return colName + L": все";
     return colName + L" (" + to_wstring(gFilters[idx].checkedValues.size()) + L")";
 }
@@ -2196,6 +2218,7 @@ void updateFilterBtnTexts() {
 
 void populateColumnCombo(HWND hCb, int activeField) {
     SendMessageW(hCb, CB_RESETCONTENT, 0, 0);
+    SendMessageW(hCb, CB_ADDSTRING, 0, (LPARAM)L""); // индекс 0 — пустой параметр по умолчанию
     int sel = 0;
     for (int f = 0; f < NF; f++) {
         int idx = (int)SendMessageW(hCb, CB_ADDSTRING, 0, (LPARAM)LBL[f]);
@@ -2207,6 +2230,8 @@ void populateColumnCombo(HWND hCb, int activeField) {
 static vector<S> collectDistinctColumnValues(int fieldIdx) {
     set<S> uniqueLower;
     vector<S> vals;
+    if (fieldIdx < 0 || fieldIdx >= NF) return vals;
+
     bool hasEmpty = false;
 
     if (fieldIdx == F_DISKTYPE) {
@@ -2241,7 +2266,7 @@ static vector<S> collectDistinctColumnValues(int fieldIdx) {
 }
 
 static bool rowMatchesSingleFilter(const Pc& p, const MultiFilterState& st) {
-    if (st.checkedValues.empty()) return true;
+    if (st.colField < 0 || st.colField >= NF || st.checkedValues.empty()) return true;
     S v = trim(p[st.colField]);
     S key = v.empty() ? L"(пусто)" : lower(v);
     if (st.checkedValues.count(key) > 0) return true;
@@ -2254,7 +2279,7 @@ static bool rowMatchesSingleFilter(const Pc& p, const MultiFilterState& st) {
 }
 
 static void layoutChecklistItems(ChecklistPopupCtx* ctx) {
-    if (!ctx) return;
+    if (!ctx || !ctx->hwnd) return;
     int maxScroll = max<int>(0, ctx->contentH - ctx->listAreaH);
     ctx->scrollY = max<int>(0, min<int>(ctx->scrollY, maxScroll));
 
@@ -2270,9 +2295,10 @@ static void layoutChecklistItems(ChecklistPopupCtx* ctx) {
     for (size_t i = 0; i < ctx->checks.size(); i++) {
         int baseY = ctx->listAreaTop + (int)i * 24 - ctx->scrollY;
         bool vis = (baseY + 22 > ctx->listAreaTop) && (baseY < ctx->listAreaTop + ctx->listAreaH);
-        MoveWindow(ctx->checks[i], 10, baseY, 255, 22, TRUE);
+        MoveWindow(ctx->checks[i], 10, baseY, 252, 22, TRUE);
         ShowWindow(ctx->checks[i], vis ? SW_SHOW : SW_HIDE);
     }
+    InvalidateRect(ctx->hwnd, nullptr, TRUE);
 }
 
 LRESULT CALLBACK ChecklistPopupProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2309,13 +2335,28 @@ LRESULT CALLBACK ChecklistPopupProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             S key = lower(disp);
             HWND hChk = CreateWindowExW(0, L"BUTTON", disp.c_str(),
                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                      10, ctx->listAreaTop + (int)i * 24, 255, 22, hw,
+                                      10, ctx->listAreaTop + (int)i * 24, 252, 22, hw,
                                       (HMENU)(INT_PTR)(ID_CHK_BASE + i), GetModuleHandleW(0), 0);
             SendMessageW(hChk, WM_SETFONT, (WPARAM)gFont, TRUE);
             if (ctx->tempSelected.count(key) > 0) SendMessageW(hChk, BM_SETCHECK, BST_CHECKED, 0);
+            WNDPROC prev = (WNDPROC)SetWindowLongPtrW(hChk, GWLP_WNDPROC, (LONG_PTR)PopupCheckSubclassProc);
+            if (!gOrigCheckProc && prev) gOrigCheckProc = prev;
             ctx->checks.push_back(hChk);
         }
         layoutChecklistItems(ctx);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hw, &ps);
+        if (ctx && ctx->allDisplayVals.empty()) {
+            RECT rc{12, ctx->listAreaTop + 8, 270, ctx->listAreaTop + 40};
+            SelectObject(hdc, gFont);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, GetSysColor(COLOR_GRAYTEXT));
+            DrawTextW(hdc, L"Сначала выберите параметр слева", -1, &rc, DT_LEFT | DT_WORDBREAK);
+        }
+        EndPaint(hw, &ps);
         return 0;
     }
     case WM_VSCROLL: {
@@ -2364,8 +2405,10 @@ LRESULT CALLBACK ChecklistPopupProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
                     chosen.insert(lower(ctx->allDisplayVals[i]));
                 }
             }
-            if (chosen.size() == ctx->allDisplayVals.size()) gFilters[ctx->filterIdx].checkedValues.clear();
-            else gFilters[ctx->filterIdx].checkedValues = std::move(chosen);
+            if (!ctx->allDisplayVals.empty() && chosen.size() == ctx->allDisplayVals.size())
+                gFilters[ctx->filterIdx].checkedValues.clear();
+            else
+                gFilters[ctx->filterIdx].checkedValues = std::move(chosen);
             ctx->applied = true;
             ctx->closed = true;
             updateFilterBtnTexts();
@@ -2385,7 +2428,12 @@ LRESULT CALLBACK ChecklistPopupProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
 void openFilterChecklistPopup(int filterIdx) {
     if (filterIdx < 0 || filterIdx >= 3) return;
     int colSel = (int)SendMessageW(hFltCol[filterIdx], CB_GETCURSEL, 0, 0);
-    if (colSel >= 0 && colSel < NF) gFilters[filterIdx].colField = colSel;
+    gFilters[filterIdx].colField = (colSel >= 1 && colSel <= NF) ? (colSel - 1) : -1;
+
+    if (gFilters[filterIdx].colField < 0) {
+        setStatus(L"Сначала выберите параметр для фильтрации в выпадающем списке слева.");
+        return;
+    }
 
     static bool reg = false;
     if (!reg) {
@@ -2411,7 +2459,6 @@ void openFilterChecklistPopup(int filterIdx) {
     int rows = (int)ctx.allDisplayVals.size();
     int h = min<int>(380, max<int>(100, 48 + rows * 24));
 
-    EnableWindow(hMain, FALSE);
     HWND pop = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CLIENTEDGE,
                              L"PcBaseFilterPopup", L"",
                              WS_POPUP | WS_VISIBLE | WS_VSCROLL | WS_BORDER,
@@ -2434,7 +2481,6 @@ void openFilterChecklistPopup(int filterIdx) {
         DispatchMessageW(&m);
     }
     if (IsWindow(pop)) DestroyWindow(pop);
-    EnableWindow(hMain, TRUE);
     SetForegroundWindow(hMain);
     if (ctx.applied) refreshList();
 }
@@ -3256,8 +3302,9 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             if (code == CBN_SELCHANGE) {
                 int fIdx = id - ID_FLT_COL1;
                 int sel = (int)SendMessageW(hFltCol[fIdx], CB_GETCURSEL, 0, 0);
-                if (sel >= 0 && sel < NF && gFilters[fIdx].colField != sel) {
-                    gFilters[fIdx].colField = sel;
+                int newField = (sel >= 1 && sel <= NF) ? (sel - 1) : -1;
+                if (gFilters[fIdx].colField != newField) {
+                    gFilters[fIdx].colField = newField;
                     gFilters[fIdx].checkedValues.clear();
                     updateFilterBtnTexts();
                     refreshList();
@@ -3270,7 +3317,11 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (id == ID_FLT_RESET && code == BN_CLICKED) {
-            for (int i = 0; i < 3; i++) gFilters[i].checkedValues.clear();
+            for (int i = 0; i < 3; i++) {
+                gFilters[i].colField = -1;
+                gFilters[i].checkedValues.clear();
+                SendMessageW(hFltCol[i], CB_SETCURSEL, 0, 0);
+            }
             updateFilterBtnTexts();
             refreshList();
             return 0;
