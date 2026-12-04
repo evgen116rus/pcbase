@@ -2607,7 +2607,7 @@ void layout(int w, int h) {
     MoveWindow(btnFltReset, fx, 105, 82, 23, TRUE);
     MoveWindow(chkConsole, fx + 88, 106, 155, 22, TRUE);
 
-    int panelH = 196, listY = 134, statusH = 22;
+    int panelH = 214, listY = 134, statusH = 22;
     int listH = h - listY - panelH - statusH - 14;
     if (listH < 80) listH = 80;
     MoveWindow(hList, m, listY, w - 2 * m, listH, TRUE);
@@ -2625,17 +2625,19 @@ void layout(int w, int h) {
         MoveWindow(lblEd[i], 388, y + 3, 112, 20, TRUE);
         MoveWindow(hEd[i], 504, y, 260, 24, TRUE);
     }
+    int btnY = py + 174;
     int noteY = py + 22 + 3 * 28;
     MoveWindow(lblEd[7], 388, noteY + 3, 112, 20, TRUE);
-    MoveWindow(hEd[7], 504, noteY, 260, 56, TRUE);
+    MoveWindow(hEd[7], 504, noteY, 260, (btnY + 28) - noteY, TRUE);
 
-    int nameY = py + 158;
-    MoveWindow(lblEd[8], 388, nameY + 3, 75, 20, TRUE);
-    MoveWindow(hEd[8], 466, nameY, 298, 24, TRUE);
+    // «Имя ПК» - в левой колонке, пятой строкой под «Местоположение»
+    int nameY = py + 22 + 4 * 28;
+    MoveWindow(lblEd[8], 20, nameY + 3, 145, 20, TRUE);
+    MoveWindow(hEd[8], 168, nameY, 205, 24, TRUE);
 
-    MoveWindow(btnSave, 20, py + 156, 115, 28, TRUE);
-    MoveWindow(btnAdd, 142, py + 156, 115, 28, TRUE);
-    MoveWindow(btnDel, 264, py + 156, 109, 28, TRUE);
+    MoveWindow(btnSave, 20, btnY, 115, 28, TRUE);
+    MoveWindow(btnAdd, 142, btnY, 115, 28, TRUE);
+    MoveWindow(btnDel, 264, btnY, 109, 28, TRUE);
 
     MoveWindow(grpInfo, 800, py, w - 810, panelH, TRUE);
     MoveWindow(hInfo, 810, py + 18, w - 830, panelH - 28, TRUE);
