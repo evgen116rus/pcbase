@@ -2173,6 +2173,13 @@ struct ChecklistPopupCtx {
     vector<S> allDisplayVals;
     vector<HWND> checks;
     set<S> tempSelected;
+    int scrollY = 0;
+    int contentH = 0;
+    int listAreaTop = 38;
+    int listAreaH = 260;
+    bool applied = false;
+    bool closed = false;
+    HWND hwnd = nullptr;
 };
 
 static S formatFilterBtnLabel(int idx) {
@@ -2246,43 +2253,102 @@ static bool rowMatchesSingleFilter(const Pc& p, const MultiFilterState& st) {
     return false;
 }
 
+static void layoutChecklistItems(ChecklistPopupCtx* ctx) {
+    if (!ctx) return;
+    int maxScroll = max<int>(0, ctx->contentH - ctx->listAreaH);
+    ctx->scrollY = max<int>(0, min<int>(ctx->scrollY, maxScroll));
+
+    SCROLLINFO si{};
+    si.cbSize = sizeof si;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = max<int>(0, ctx->contentH - 1);
+    si.nPage = (UINT)max<int>(1, ctx->listAreaH);
+    si.nPos = ctx->scrollY;
+    SetScrollInfo(ctx->hwnd, SB_VERT, &si, TRUE);
+
+    for (size_t i = 0; i < ctx->checks.size(); i++) {
+        int baseY = ctx->listAreaTop + (int)i * 24 - ctx->scrollY;
+        bool vis = (baseY + 22 > ctx->listAreaTop) && (baseY < ctx->listAreaTop + ctx->listAreaH);
+        MoveWindow(ctx->checks[i], 10, baseY, 255, 22, TRUE);
+        ShowWindow(ctx->checks[i], vis ? SW_SHOW : SW_HIDE);
+    }
+}
+
 LRESULT CALLBACK ChecklistPopupProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     ChecklistPopupCtx* ctx = (ChecklistPopupCtx*)GetWindowLongPtrW(hw, GWLP_USERDATA);
     enum { ID_CHK_BASE = 5000, ID_BTN_ALL = 6001, ID_BTN_CLR = 6002, ID_BTN_OK = 6003 };
     switch (msg) {
     case WM_CREATE: {
         ctx = (ChecklistPopupCtx*)((CREATESTRUCTW*)lp)->lpCreateParams;
+        ctx->hwnd = hw;
         SetWindowLongPtrW(hw, GWLP_USERDATA, (LONG_PTR)ctx);
+
+        RECT crc{};
+        GetClientRect(hw, &crc);
 
         int y = 8;
         HWND bAll = CreateWindowExW(0, L"BUTTON", L"Все", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                  8, y, 75, 24, hw, (HMENU)(INT_PTR)ID_BTN_ALL, GetModuleHandleW(0), 0);
+                                  8, y, 68, 24, hw, (HMENU)(INT_PTR)ID_BTN_ALL, GetModuleHandleW(0), 0);
         HWND bClr = CreateWindowExW(0, L"BUTTON", L"Снять", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                  88, y, 80, 24, hw, (HMENU)(INT_PTR)ID_BTN_CLR, GetModuleHandleW(0), 0);
+                                  80, y, 72, 24, hw, (HMENU)(INT_PTR)ID_BTN_CLR, GetModuleHandleW(0), 0);
         HWND bOk = CreateWindowExW(0, L"BUTTON", L"Применить", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                                 173, y, 105, 24, hw, (HMENU)(INT_PTR)ID_BTN_OK, GetModuleHandleW(0), 0);
+                                 156, y, max<int>(80, crc.right - 164), 24, hw, (HMENU)(INT_PTR)ID_BTN_OK, GetModuleHandleW(0), 0);
         SendMessageW(bAll, WM_SETFONT, (WPARAM)gFont, TRUE);
         SendMessageW(bClr, WM_SETFONT, (WPARAM)gFont, TRUE);
         SendMessageW(bOk, WM_SETFONT, (WPARAM)gFont, TRUE);
 
-        y = 38;
+        ctx->listAreaTop = 38;
+        ctx->listAreaH = max<int>(40, crc.bottom - ctx->listAreaTop - 8);
+        ctx->contentH = (int)ctx->allDisplayVals.size() * 24;
+        ctx->scrollY = 0;
+
         ctx->checks.clear();
         for (size_t i = 0; i < ctx->allDisplayVals.size(); i++) {
             const S& disp = ctx->allDisplayVals[i];
             S key = lower(disp);
             HWND hChk = CreateWindowExW(0, L"BUTTON", disp.c_str(),
-                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | BS_MULTILINE,
-                                      10, y, 260, 22, hw, (HMENU)(INT_PTR)(ID_CHK_BASE + i),
-                                      GetModuleHandleW(0), 0);
+                                      WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+                                      10, ctx->listAreaTop + (int)i * 24, 255, 22, hw,
+                                      (HMENU)(INT_PTR)(ID_CHK_BASE + i), GetModuleHandleW(0), 0);
             SendMessageW(hChk, WM_SETFONT, (WPARAM)gFont, TRUE);
             if (ctx->tempSelected.count(key) > 0) SendMessageW(hChk, BM_SETCHECK, BST_CHECKED, 0);
             ctx->checks.push_back(hChk);
-            y += 24;
         }
+        layoutChecklistItems(ctx);
         return 0;
     }
+    case WM_VSCROLL: {
+        if (!ctx) break;
+        int maxScroll = max<int>(0, ctx->contentH - ctx->listAreaH);
+        int code = LOWORD(wp);
+        int pos = ctx->scrollY;
+        if (code == SB_LINEUP) pos -= 24;
+        else if (code == SB_LINEDOWN) pos += 24;
+        else if (code == SB_PAGEUP) pos -= ctx->listAreaH;
+        else if (code == SB_PAGEDOWN) pos += ctx->listAreaH;
+        else if (code == SB_THUMBTRACK || code == SB_THUMBPOSITION) pos = HIWORD(wp);
+        ctx->scrollY = max<int>(0, min<int>(pos, maxScroll));
+        layoutChecklistItems(ctx);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        if (!ctx) break;
+        int zDelta = GET_WHEEL_DELTA_WPARAM(wp);
+        ctx->scrollY -= (zDelta / WHEEL_DELTA) * 48;
+        layoutChecklistItems(ctx);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) {
+            if (ctx) ctx->closed = true;
+            DestroyWindow(hw);
+            return 0;
+        }
+        break;
     case WM_COMMAND: {
         int id = LOWORD(wp);
+        if (!ctx) break;
         if (id == ID_BTN_ALL) {
             for (HWND hChk : ctx->checks) SendMessageW(hChk, BM_SETCHECK, BST_CHECKED, 0);
             return 0;
@@ -2300,20 +2366,24 @@ LRESULT CALLBACK ChecklistPopupProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (chosen.size() == ctx->allDisplayVals.size()) gFilters[ctx->filterIdx].checkedValues.clear();
             else gFilters[ctx->filterIdx].checkedValues = std::move(chosen);
+            ctx->applied = true;
+            ctx->closed = true;
             updateFilterBtnTexts();
             DestroyWindow(hw);
             return 0;
         }
         break;
     }
-    case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE) DestroyWindow(hw);
+    case WM_CLOSE:
+        if (ctx) ctx->closed = true;
+        DestroyWindow(hw);
         return 0;
     }
     return DefWindowProcW(hw, msg, wp, lp);
 }
 
 void openFilterChecklistPopup(int filterIdx) {
+    if (filterIdx < 0 || filterIdx >= 3) return;
     int colSel = (int)SendMessageW(hFltCol[filterIdx], CB_GETCURSEL, 0, 0);
     if (colSel >= 0 && colSel < NF) gFilters[filterIdx].colField = colSel;
 
@@ -2339,21 +2409,34 @@ void openFilterChecklistPopup(int filterIdx) {
     GetWindowRect(hFltBtn[filterIdx], &btnRc);
     int w = 295;
     int rows = (int)ctx.allDisplayVals.size();
-    int h = min<int>(420, max<int>(90, 44 + rows * 24));
+    int h = min<int>(380, max<int>(100, 48 + rows * 24));
 
+    EnableWindow(hMain, FALSE);
     HWND pop = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CLIENTEDGE,
                              L"PcBaseFilterPopup", L"",
-                             WS_POPUP | WS_VISIBLE | WS_VSCROLL,
+                             WS_POPUP | WS_VISIBLE | WS_VSCROLL | WS_BORDER,
                              btnRc.left, btnRc.bottom + 2, w, h,
                              hMain, nullptr, GetModuleHandleW(0), &ctx);
     SetFocus(pop);
 
     MSG m;
-    while (IsWindow(pop) && GetMessageW(&m, 0, 0, 0) > 0) {
+    while (!ctx.closed && IsWindow(pop) && GetMessageW(&m, 0, 0, 0) > 0) {
+        if (m.message == WM_LBUTTONDOWN || m.message == WM_RBUTTONDOWN || m.message == WM_NCLBUTTONDOWN) {
+            HWND hitHw = WindowFromPoint(m.pt);
+            bool insidePop = (hitHw == pop) || (hitHw != nullptr && IsChild(pop, hitHw));
+            if (!insidePop) {
+                ctx.closed = true;
+                DestroyWindow(pop);
+                break;
+            }
+        }
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
-    refreshList();
+    if (IsWindow(pop)) DestroyWindow(pop);
+    EnableWindow(hMain, TRUE);
+    SetForegroundWindow(hMain);
+    if (ctx.applied) refreshList();
 }
 
 static void refreshList() {
