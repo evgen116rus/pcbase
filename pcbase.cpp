@@ -25,7 +25,12 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <memory>
+#include <mutex>
+#include <regex>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 
 using namespace std;
@@ -85,6 +90,8 @@ static const wchar_t* SOCKDBFILE = L"sockets.sqlite3";
 static const wchar_t* SOCKSEED = L"sockets_seed.csv";
 static const wchar_t* SOCKURLS = L"sockets_urls.txt";
 static const wchar_t* SOCKLOGFILE = L"sockets_update.log";
+static const wchar_t* DRVDBFILE = L"hddssd.sqlite3";        // база моделей HDD/SSD
+static const wchar_t* DRVLOGFILE = L"hddssd_update.log";
 static const wchar_t* OLD_TSV = L"pcbase.tsv";
 sqlite3* gdb = nullptr;
 sqlite3* gsdb = nullptr;
@@ -101,7 +108,7 @@ vector<pair<S, S>> gSocketList;
 enum { ID_TIMER_PERIODIC_PING = 901 };
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
            WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_STATUS = WM_APP + 6,
-           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9;
+           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9, WM_DRVDB_DONE = WM_APP + 10;
 
 // ---------- утилиты ----------
 S lower(S s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
@@ -1274,6 +1281,710 @@ S osVersionBuild(const S& full, const S& productHint = L"") {
 }
 struct Mon { S model, name, diag, sn; };
 
+// ---------- база моделей HDD/SSD: hddssd.sqlite3 ----------
+// В базе лежат модели накопителей с явным типом HDD или SSD. Данные берутся из открытых источников
+// (списки linuxhw/SMART и linuxhw/EnterpriseDrive, база smartmontools drivedb.h), см. drvSources().
+// Поиск работает по нормализованному названию модели: сначала точное совпадение, затем семейство
+// (часть до «-»), затем усечённые названия и, в последнюю очередь, шаблоны (regexp) из drivedb.h.
+// Модуль не зависит от Windows: работает со строками UTF-8 и C API SQLite.
+struct DrvRec {
+    string vendor, model, type, iface, source;   // type: "HDD" или "SSD"
+    int prio = 0;                                // чем больше, тем выше доверие к источнику
+    bool trunc = false;                          // название в источнике обрезано («...»)
+};
+struct DrvPat { string family, regex, type; };
+
+static string drvTrim(const string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') a++;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') b--;
+    return s.substr(a, b - a);
+}
+static string drvLowerAscii(string s) {
+    for (auto& c : s) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+    return s;
+}
+// Ключ поиска: только латинские буквы и цифры, нижний регистр («WDC WD10EZEX-08WN4A0» -> «wdcwd10ezex08wn4a0»).
+static string drvNorm(const string& s) {
+    string r;
+    r.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c >= 'A' && c <= 'Z') r += (char)(c + 32);
+        else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) r += (char)c;
+    }
+    return r;
+}
+static bool drvIsDigit(char c) { return c >= '0' && c <= '9'; }
+static bool drvAllDigits(const string& w) {
+    if (w.empty()) return false;
+    for (char c : w) if (!drvIsDigit(c)) return false;
+    return true;
+}
+// Слово-ёмкость: 250GB, 1TB, 240G, 1.5T.
+static bool drvIsCapacityWord(const string& w) {
+    size_t i = 0;
+    while (i < w.size() && drvIsDigit(w[i])) i++;
+    if (i == 0) return false;
+    if (i < w.size() && w[i] == '.') {
+        size_t j = i + 1;
+        while (j < w.size() && drvIsDigit(w[j])) j++;
+        if (j > i + 1) i = j;
+    }
+    string u = drvLowerAscii(w.substr(i));
+    return u == "gb" || u == "tb" || u == "mb" || u == "g" || u == "t";
+}
+static vector<string> drvWords(const string& s) {
+    vector<string> w;
+    string cur;
+    for (char c : s) {
+        if (c == ' ' || c == '_' || c == '\t' || c == ',') { if (!cur.empty()) { w.push_back(cur); cur.clear(); } }
+        else cur += c;
+    }
+    if (!cur.empty()) w.push_back(cur);
+    return w;
+}
+// Название без слов-ёмкостей («SSD 860 EVO 500GB» -> «SSD 860 EVO»).
+static string drvStripCapacity(const string& s) {
+    vector<string> w = drvWords(s), out;
+    for (size_t k = 0; k < w.size(); k++) {
+        if (drvIsCapacityWord(w[k])) continue;
+        if (drvAllDigits(w[k]) && k + 1 < w.size()) {
+            string nx = drvLowerAscii(w[k + 1]);
+            if (nx == "gb" || nx == "tb") { k++; continue; }
+        }
+        out.push_back(w[k]);
+    }
+    string r;
+    for (auto& x : out) r += (r.empty() ? "" : " ") + x;
+    return r;
+}
+// Часть названия до первого «-» или пробела: основа семейства («WD10EZEX-08WN4A0» -> «wd10ezex»).
+static string drvBaseKey(const string& s) {
+    size_t p = s.find_first_of("- ");
+    string head = (p == string::npos) ? string() : s.substr(0, p);
+    string k = drvNorm(head);
+    if (k.size() < 6) return "";
+    bool dg = false;
+    for (char c : k) if (drvIsDigit(c)) { dg = true; break; }
+    return dg ? k : "";
+}
+
+// ---------- разбор источников ----------
+// Списки linuxhw (All_HDD.md, All_SSD.md, All_NVMe.md): строки вида «| MFG | Model | Size | Drive ID | ... |».
+static size_t drvParseLinuxhw(const string& text, const char* type, const char* iface, const char* source, int prio,
+                              vector<DrvRec>& out) {
+    set<pair<string, string>> seen;
+    size_t added = 0, pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find('\n', pos);
+        if (e == string::npos) e = text.size();
+        string line = text.substr(pos, e - pos);
+        pos = e + 1;
+        if (line.size() < 5 || line[0] != '|') continue;
+        vector<string> c;
+        size_t a = 1;
+        while (a <= line.size()) {
+            size_t b = line.find('|', a);
+            if (b == string::npos) b = line.size();
+            c.push_back(drvTrim(line.substr(a, b - a)));
+            a = b + 1;
+        }
+        if (c.size() < 3) continue;
+        string vendor = c[0], model = c[1];
+        if (vendor == "MFG" || vendor.rfind("---", 0) == 0 || model.empty()) continue;
+        bool trunc = false;
+        while (model.size() >= 3 && model.compare(model.size() - 3, 3, "...") == 0) { model.erase(model.size() - 3); trunc = true; }
+        model = drvTrim(model);
+        if (model.size() < 2) continue;
+        if (!seen.insert({drvLowerAscii(vendor), drvLowerAscii(model) + (trunc ? "~" : "")}).second) continue;
+        DrvRec r;
+        r.vendor = vendor; r.model = model; r.type = type; r.iface = iface; r.source = source; r.prio = prio; r.trunc = trunc;
+        out.push_back(r);
+        added++;
+    }
+    return added;
+}
+
+// drivedb.h из smartmontools: массив записей { "семейство", "regexp модели", "regexp прошивки", "предупреждение", "параметры" }.
+static bool drvContainsAny(const string& hay, std::initializer_list<const char*> needles) {
+    for (const char* n : needles) if (hay.find(n) != string::npos) return true;
+    return false;
+}
+// Семейство относится к SSD, если это видно по названию или по атрибутам износа в параметрах.
+static string drvClassifyFamily(const string& family, const string& presets) {
+    string f = drvLowerAscii(family);
+    if (drvContainsAny(f, {"ssd", "solid state", "flash", "nvme", "sandforce", "indilinx", "emmc", "msata", "cfast", "compactflash"}))
+        return "SSD";
+    // SSD-семейства без слова SSD в названии (контроллеры и серии)
+    if (drvContainsAny(f, {"phison", "silicon motion", "jmicron jmf", "marvell based", "ocz vertex", "ocz agility", "ocz vector",
+                           "ocz arc", "ocz octane", "ocz petrol", "ocz onyx", "ocz trion", "ocz vx", "plextor m", "crucial m4",
+                           "crucial m500", "crucial bx", "crucial mx", "micron m5", "micron m6", "intel x25", "intel 3", "intel 5",
+                           "intel 7", "intel dc", "intel optane", "toshiba thn", "kingston v+", "innodisk", "innolite", "sf-"}))
+        return "SSD";
+    string p = drvLowerAscii(presets);
+    if (drvContainsAny(p, {"wear_leveling", "media_wearout", "ssd_life", "percent_lifetime", "lifetime_remain", "remaining_life",
+                           "erase_fail", "program_fail", "available_reserv", "unused_rsvd", "host_writes", "nand_writes",
+                           "total_lbas_written", "wear_range", "remaining_lifetime", "life_curve"}))
+        return "SSD";
+    return "HDD";
+}
+struct DrvTok { char kind; string s; };   // kind: '{' '}' ',' 's'
+static void drvTokenize(const string& t, vector<DrvTok>& out) {
+    size_t i = 0, n = t.size();
+    bool lastStr = false;
+    while (i < n) {
+        char c = t[i];
+        if (c == '/' && i + 1 < n && t[i + 1] == '/') { while (i < n && t[i] != '\n') i++; continue; }
+        if (c == '/' && i + 1 < n && t[i + 1] == '*') {
+            size_t e = t.find("*/", i + 2);
+            i = (e == string::npos) ? n : e + 2;
+            continue;
+        }
+        if (c == '"') {
+            string s;
+            i++;
+            while (i < n && t[i] != '"') {
+                if (t[i] == '\\' && i + 1 < n) {
+                    char x = t[i + 1];
+                    s += (x == 'n') ? '\n' : (x == 't') ? '\t' : x;
+                    i += 2;
+                } else s += t[i++];
+            }
+            i++;
+            if (lastStr && !out.empty() && out.back().kind == 's') out.back().s += s;   // соседние литералы склеиваются
+            else out.push_back({'s', s});
+            lastStr = true;
+            continue;
+        }
+        if (c == '{' || c == '}' || c == ',') { out.push_back({c, string()}); lastStr = false; i++; continue; }
+        i++;
+    }
+}
+static size_t drvParseSmartDrivedb(const string& text, vector<DrvPat>& out) {
+    size_t at = text.find("builtin_knowndrives");
+    if (at == string::npos) return 0;
+    vector<DrvTok> tk;
+    drvTokenize(text.substr(at), tk);
+    size_t added = 0;
+    int depth = 0;
+    vector<string> cur;
+    for (const auto& t : tk) {
+        if (t.kind == '{') { depth++; if (depth == 2) cur.clear(); continue; }
+        if (t.kind == '}') {
+            if (depth == 2 && cur.size() >= 2) {
+                const string& fam = cur[0];
+                const string& rx = cur[1];
+                string presets = cur.size() >= 5 ? cur[4] : string();
+                bool special = fam.rfind("VERSION", 0) == 0 || fam == "DEFAULT" || fam.rfind("USB:", 0) == 0;
+                if (!special && !rx.empty() && rx != "-" && rx != ".*") {
+                    out.push_back({fam, rx, drvClassifyFamily(fam, presets)});
+                    added++;
+                }
+            }
+            depth--;
+            if (depth <= 0) break;
+            continue;
+        }
+        if (t.kind == 's' && depth == 2) cur.push_back(t.s);
+    }
+    return added;
+}
+
+// ---------- хранилище SQLite ----------
+static bool drvDbExec(sqlite3* db, const char* sql) { return sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK; }
+static bool drvDbEnsureSchema(sqlite3* db) {
+    return drvDbExec(db,
+        "CREATE TABLE IF NOT EXISTS drive_model ("
+        " key TEXT NOT NULL,"                 // нормализованная модель
+        " vendor TEXT NOT NULL DEFAULT '',"
+        " model TEXT NOT NULL,"
+        " type TEXT NOT NULL,"                // HDD | SSD
+        " iface TEXT NOT NULL DEFAULT '',"    // NVMe, если известно
+        " source TEXT NOT NULL,"
+        " prio INTEGER NOT NULL DEFAULT 0,"
+        " trunc INTEGER NOT NULL DEFAULT 0,"
+        " updated TEXT NOT NULL DEFAULT '',"
+        " PRIMARY KEY (key, vendor, source))") &&
+        drvDbExec(db, "CREATE INDEX IF NOT EXISTS ix_drive_model_key ON drive_model(key)") &&
+        drvDbExec(db,
+        "CREATE TABLE IF NOT EXISTS drive_pattern ("
+        " ord INTEGER PRIMARY KEY,"
+        " regex TEXT NOT NULL,"
+        " family TEXT NOT NULL DEFAULT '',"
+        " type TEXT NOT NULL,"
+        " source TEXT NOT NULL,"
+        " updated TEXT NOT NULL DEFAULT '')") &&
+        drvDbExec(db,
+        "CREATE TABLE IF NOT EXISTS drive_source ("
+        " source TEXT PRIMARY KEY,"
+        " url TEXT NOT NULL DEFAULT '',"
+        " records INTEGER NOT NULL DEFAULT 0,"
+        " updated TEXT NOT NULL DEFAULT '')");
+}
+static bool drvDbSourceInfo(sqlite3* db, const string& source, const string& url, size_t records, const string& stamp) {
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO drive_source(source,url,records,updated) VALUES(?1,?2,?3,?4)", -1, &st, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(st, 1, source.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 2, url.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 3, (sqlite3_int64)records);
+    sqlite3_bind_text(st, 4, stamp.c_str(), -1, SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(st) == SQLITE_DONE;
+    sqlite3_finalize(st);
+    return ok;
+}
+// Полностью заменяет записи одного источника новыми (в одной транзакции; при ошибке старые остаются).
+static bool drvDbReplaceModels(sqlite3* db, const string& source, const string& url, const vector<DrvRec>& recs, const string& stamp, string& err) {
+    if (!drvDbExec(db, "BEGIN IMMEDIATE")) { err = "не удалось начать транзакцию: " + string(sqlite3_errmsg(db)); return false; }
+    bool ok = true;
+    sqlite3_stmt* del = nullptr;
+    if (sqlite3_prepare_v2(db, "DELETE FROM drive_model WHERE source=?1", -1, &del, nullptr) == SQLITE_OK) {
+        sqlite3_bind_text(del, 1, source.c_str(), -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(del) == SQLITE_DONE;
+        sqlite3_finalize(del);
+    } else ok = false;
+    sqlite3_stmt* ins = nullptr;
+    if (ok && sqlite3_prepare_v2(db,
+            "INSERT OR REPLACE INTO drive_model(key,vendor,model,type,iface,source,prio,trunc,updated) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            -1, &ins, nullptr) != SQLITE_OK) ok = false;
+    for (size_t i = 0; ok && i < recs.size(); i++) {
+        const DrvRec& r = recs[i];
+        string key = drvNorm(r.model);
+        if (key.empty()) continue;
+        sqlite3_bind_text(ins, 1, key.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 2, r.vendor.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 3, r.model.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 4, r.type.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 5, r.iface.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 6, r.source.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(ins, 7, r.prio);
+        sqlite3_bind_int(ins, 8, r.trunc ? 1 : 0);
+        sqlite3_bind_text(ins, 9, stamp.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(ins) != SQLITE_DONE) ok = false;
+        sqlite3_reset(ins);
+    }
+    if (ins) sqlite3_finalize(ins);
+    if (ok) ok = drvDbSourceInfo(db, source, url, recs.size(), stamp);
+    if (!ok) err = sqlite3_errmsg(db);
+    drvDbExec(db, ok ? "COMMIT" : "ROLLBACK");
+    return ok;
+}
+static bool drvDbReplacePatterns(sqlite3* db, const string& source, const string& url, const vector<DrvPat>& pats, const string& stamp, string& err) {
+    if (!drvDbExec(db, "BEGIN IMMEDIATE")) { err = "не удалось начать транзакцию: " + string(sqlite3_errmsg(db)); return false; }
+    bool ok = drvDbExec(db, "DELETE FROM drive_pattern");
+    sqlite3_stmt* ins = nullptr;
+    if (ok && sqlite3_prepare_v2(db, "INSERT INTO drive_pattern(ord,regex,family,type,source,updated) VALUES(?1,?2,?3,?4,?5,?6)", -1, &ins, nullptr) != SQLITE_OK) ok = false;
+    for (size_t i = 0; ok && i < pats.size(); i++) {
+        sqlite3_bind_int(ins, 1, (int)i + 1);
+        sqlite3_bind_text(ins, 2, pats[i].regex.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 3, pats[i].family.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 4, pats[i].type.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 5, source.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(ins, 6, stamp.c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(ins) != SQLITE_DONE) ok = false;
+        sqlite3_reset(ins);
+    }
+    if (ins) sqlite3_finalize(ins);
+    if (ok) ok = drvDbSourceInfo(db, source, url, pats.size(), stamp);
+    if (!ok) err = sqlite3_errmsg(db);
+    drvDbExec(db, ok ? "COMMIT" : "ROLLBACK");
+    return ok;
+}
+
+// ---------- поиск в памяти ----------
+struct DrvCompiled { string lit, src; char type; shared_ptr<regex> rx; bool bad = false; };
+struct DrvCache {
+    unordered_map<string, pair<char, int>> exact;     // ключ -> (H/S, приоритет)
+    unordered_map<string, pair<char, int>> base;      // основа семейства -> (H/S, приоритет); '?' - типы расходятся
+    vector<tuple<string, char, int>> prefixes;        // обрезанные названия
+    set<string> vendors;                              // нормализованные имена производителей
+    vector<DrvCompiled> patterns;
+    size_t models = 0;
+    bool loaded = false;
+};
+static DrvCache gDrv;
+static mutex gDrvMtx;
+
+static void drvPut(unordered_map<string, pair<char, int>>& m, const string& key, char t, int prio) {
+    if (key.size() < 3) return;
+    auto it = m.find(key);
+    if (it == m.end()) m[key] = {t, prio};
+    else if (prio > it->second.second) it->second = {t, prio};
+}
+static void drvPutBase(unordered_map<string, pair<char, int>>& m, const string& key, char t, int prio) {
+    if (key.empty()) return;
+    auto it = m.find(key);
+    if (it == m.end()) m[key] = {t, prio};
+    else if (it->second.first != t) {
+        if (prio > it->second.second) it->second = {t, prio};
+        else if (prio == it->second.second) it->second.first = '?';
+    }
+}
+static string drvLiteralPrefix(const string& rx) {
+    size_t i = (!rx.empty() && rx[0] == '^') ? 1 : 0;
+    if (i == 0) return "";
+    string lit;
+    while (i < rx.size()) {
+        char c = rx[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || drvIsDigit(c) || c == ' ' || c == '-' || c == '_';
+        if (!ok) break;
+        // квантификатор относится к предыдущему символу - он в префикс не входит
+        if (i + 1 < rx.size() && (rx[i + 1] == '?' || rx[i + 1] == '*' || rx[i + 1] == '+' || rx[i + 1] == '{' || rx[i + 1] == '|')) break;
+        lit += c;
+        i++;
+    }
+    return drvLowerAscii(lit);
+}
+// Загружает таблицы SQLite в память (вызывать после каждого обновления базы).
+static bool drvCacheLoad(sqlite3* db) {
+    DrvCache c;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT key, vendor, model, type, prio, trunc FROM drive_model", -1, &st, nullptr) != SQLITE_OK) return false;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        auto txt = [&](int i) { const unsigned char* p = sqlite3_column_text(st, i); return p ? string((const char*)p) : string(); };
+        string key = txt(0), vendor = txt(1), model = txt(2), type = txt(3);
+        int prio = sqlite3_column_int(st, 4);
+        bool trunc = sqlite3_column_int(st, 5) != 0;
+        char t = (type == "SSD") ? 'S' : 'H';
+        string vk = drvNorm(vendor);
+        if (vk.size() >= 2) c.vendors.insert(vk);
+        c.models++;
+        if (trunc) {
+            if (key.size() >= 6) c.prefixes.emplace_back(key, t, prio);
+            continue;
+        }
+        string nocap = drvNorm(drvStripCapacity(model));
+        drvPut(c.exact, key, t, prio);
+        drvPut(c.exact, nocap, t, prio);
+        if (!vk.empty()) { drvPut(c.exact, vk + key, t, prio); drvPut(c.exact, vk + nocap, t, prio); }
+        drvPutBase(c.base, drvBaseKey(model), t, prio);
+    }
+    sqlite3_finalize(st);
+    static const char* extra[] = {"westerndigital", "wdc", "seagate", "samsung", "hitachi", "hgst", "toshiba", "fujitsu", "maxtor",
+        "kingston", "crucial", "micron", "intel", "sandisk", "adata", "ocz", "corsair", "plextor", "transcend", "smartbuy",
+        "siliconpower", "skhynix", "hynix", "apacer", "gigabyte", "teamgroup", "liteon", "patriot", "pny", "kioxia", "phison",
+        "netac", "goodram", "apple", "quantum", "lexar", "mushkin", "innodisk", "hikvision", "kingspec", "verbatim", "sabrent",
+        "addlink", "inland", "ibm", "hpe", "spcc", "dell", "lenovo", "asus", "msi", "zotac", "colorful", "zhitai", "wd"};
+    for (const char* v : extra) c.vendors.insert(v);
+
+    if (sqlite3_prepare_v2(db, "SELECT regex, type FROM drive_pattern ORDER BY ord", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const unsigned char* r = sqlite3_column_text(st, 0);
+            const unsigned char* ty = sqlite3_column_text(st, 1);
+            if (!r) continue;
+            DrvCompiled p;
+            p.src = (const char*)r;
+            p.type = (ty && string((const char*)ty) == "SSD") ? 'S' : 'H';
+            p.lit = drvLiteralPrefix(p.src);
+            c.patterns.push_back(std::move(p));
+        }
+        sqlite3_finalize(st);
+    }
+    c.loaded = true;
+    lock_guard<mutex> g(gDrvMtx);
+    gDrv = std::move(c);
+    return true;
+}
+static size_t drvCacheModels() { lock_guard<mutex> g(gDrvMtx); return gDrv.models; }
+
+struct DrvHit { string type; string how; };   // type: "HDD" / "SSD" / "" (не найдено)
+static string drvTypeName(char t) { return t == 'S' ? "SSD" : t == 'H' ? "HDD" : ""; }
+
+// Находит тип накопителя по названию модели из репорта, например «Samsung SSD 860 EVO 500GB» или «WDC WD10EZEX-08WN4A0».
+static DrvHit drvLookup(const string& modelRaw) {
+    DrvHit hit;
+    string s = drvTrim(modelRaw);
+    // служебные слова перед моделью
+    for (const char* pre : {"nvme ", "ata ", "scsi ", "sata ", "usb "}) {
+        if (drvLowerAscii(s).rfind(pre, 0) == 0) { s = drvTrim(s.substr(strlen(pre))); break; }
+    }
+    if (drvNorm(s).size() < 3) return hit;
+
+    lock_guard<mutex> g(gDrvMtx);
+    if (!gDrv.loaded) return hit;
+
+    string full = drvNorm(s), nocapS = drvStripCapacity(s), nocap = drvNorm(nocapS);
+    // отбрасываем производителя в начале (самое длинное совпадение)
+    auto stripVendor = [&](const string& k) {
+        size_t best = 0;
+        for (const string& v : gDrv.vendors)
+            if (v.size() > best && k.size() >= v.size() + 3 && k.compare(0, v.size(), v) == 0) best = v.size();
+        return best ? k.substr(best) : k;
+    };
+    string nv = stripVendor(full), nvc = stripVendor(nocap);
+
+    for (const string& k : {full, nocap, nv, nvc}) {
+        auto it = gDrv.exact.find(k);
+        if (it != gDrv.exact.end()) { hit.type = drvTypeName(it->second.first); hit.how = "точное совпадение"; return hit; }
+    }
+    // семейство: часть до «-» (у моделей одной серии отличается только хвост)
+    {
+        string vs = s;
+        string vk;
+        // снимаем производителя и с исходной строки, чтобы взять основу именно модели
+        string lowS = drvLowerAscii(s);
+        size_t cut = 0;
+        for (const string& v : gDrv.vendors) {
+            if (v.size() < 2 || lowS.size() < v.size()) continue;
+            // сравнение по буквам-цифрам, пропуская разделители
+            size_t i = 0, j = 0;
+            while (i < lowS.size() && j < v.size()) {
+                char ch = lowS[i];
+                bool alnum = (ch >= 'a' && ch <= 'z') || drvIsDigit(ch);
+                if (!alnum) { i++; continue; }
+                if (ch != v[j]) break;
+                i++; j++;
+            }
+            if (j == v.size() && i > cut && i < lowS.size()) cut = i;
+        }
+        if (cut) vs = drvTrim(s.substr(cut));
+        for (const string& cand : {vs, s}) {
+            string b = drvBaseKey(cand);
+            if (b.empty()) continue;
+            auto it = gDrv.base.find(b);
+            if (it != gDrv.base.end() && it->second.first != '?') { hit.type = drvTypeName(it->second.first); hit.how = "семейство модели"; return hit; }
+        }
+    }
+    // усечённые в источнике названия
+    for (const string& k : {nv, nvc, full}) {
+        for (const auto& p : gDrv.prefixes)
+            if (k.size() >= get<0>(p).size() && k.compare(0, get<0>(p).size(), get<0>(p)) == 0) {
+                hit.type = drvTypeName(get<1>(p)); hit.how = "усечённое название"; return hit;
+            }
+    }
+    // шаблоны из smartmontools drivedb.h
+    string lowS = drvLowerAscii(s);
+    for (auto& p : gDrv.patterns) {
+        if (p.bad) continue;
+        if (!p.lit.empty() && lowS.compare(0, p.lit.size(), p.lit) != 0) continue;
+        if (!p.rx) {
+            try { p.rx = make_shared<regex>(p.src, regex::extended | regex::icase | regex::nosubs); }
+            catch (...) { p.bad = true; continue; }
+        }
+        try {
+            if (regex_match(s, *p.rx)) { hit.type = drvTypeName(p.type); hit.how = "шаблон drivedb.h"; return hit; }
+        } catch (...) { p.bad = true; }
+    }
+    return hit;
+}
+
+
+// ---------- обновление hddssd.sqlite3 через интернет (Windows) ----------
+void appendDrvLog(const S& line) {
+    error_code ec;
+    fs::path p = fs::absolute(DRVLOGFILE, ec);
+    ofstream f(p, ios::binary | ios::app);
+    if (!f) return;
+    f << toUtf8(L"[" + nowFullStr() + L"] " + line + L"\r\n");
+}
+static S drvAscii(const string& s) { return S(s.begin(), s.end()); }
+
+// Тип накопителя по модели из репорта: «HDD», «SSD» или пусто, если модели нет в базе.
+static S drvTypeForModel(const S& model) {
+    if (trim(model).empty()) return L"";
+    return drvAscii(drvLookup(toUtf8(model)).type);
+}
+// Открывает hddssd.sqlite3 (создаёт пустую при отсутствии) и загружает её в память.
+static bool drvReloadCache() {
+    sqlite3* h = nullptr;
+    if (sqlite3_open16(DRVDBFILE, &h) != SQLITE_OK) { if (h) sqlite3_close(h); return false; }
+    sqlite3_busy_timeout(h, 5000);
+    bool ok = drvDbEnsureSchema(h) && drvCacheLoad(h);
+    sqlite3_close(h);
+    return ok;
+}
+// После обновления базы пересчитывает «Тип диска» у ПК по сохранённым моделям дисков.
+// Если для части дисков модели в базе нет, их прежние значения сохраняются.
+static int recalcDiskTypesFromDrvDb() {
+    int changed = 0;
+    for (auto& p : db) {
+        vector<S> models = splitBy(p[F_DISKMODEL], L';');
+        vector<S> types;
+        bool allFound = true, any = false;
+        for (auto& m : models) {
+            if (m.empty()) continue;
+            S t = drvTypeForModel(m);
+            if (t.empty()) allFound = false; else { types.push_back(t); any = true; }
+        }
+        if (!any) continue;
+        if (!allFound) for (auto& o : splitBy(p[F_DISKTYPE], L';')) types.push_back(o);
+        S nv = joinUniqueList(types);
+        if (nv != p[F_DISKTYPE]) { p[F_DISKTYPE] = nv; changed++; }
+    }
+    if (changed) saveDb();
+    return changed;
+}
+
+struct DrvSourceDef {
+    S name;
+    bool patterns;                 // true - файл drivedb.h, иначе список linuxhw
+    string type, iface;
+    int prio;
+    vector<S> urls;                // по порядку: первый доступный
+};
+// Источники данных. Типы HDD/SSD в списках linuxhw известны из самих файлов (отдельные списки HDD, SSD, NVMe).
+static vector<DrvSourceDef> drvSources() {
+    const S smart = L"https://raw.githubusercontent.com/linuxhw/SMART/master/";
+    const S ent = L"https://raw.githubusercontent.com/linuxhw/EnterpriseDrive/master/";
+    vector<DrvSourceDef> v;
+    v.push_back({L"linuxhw/SMART: HDD", false, "HDD", "", 30, {smart + L"All_HDD.md"}});
+    v.push_back({L"linuxhw/SMART: SSD", false, "SSD", "", 30, {smart + L"All_SSD.md"}});
+    v.push_back({L"linuxhw/SMART: NVMe", false, "SSD", "NVMe", 30, {smart + L"All_NVMe.md"}});
+    v.push_back({L"linuxhw/EnterpriseDrive: HDD", false, "HDD", "", 25, {ent + L"All_HDD.md"}});
+    v.push_back({L"linuxhw/EnterpriseDrive: SSD", false, "SSD", "", 25, {ent + L"All_SSD.md"}});
+    v.push_back({L"linuxhw/EnterpriseDrive: NVMe", false, "SSD", "NVMe", 25, {ent + L"All_NVMe.md"}});
+    v.push_back({L"smartmontools drivedb.h", true, "", "", 10, {
+        L"https://www.smartmontools.org/export/HEAD/trunk/smartmontools/drivedb.h",
+        L"https://svn.code.sf.net/p/smartmontools/code/trunk/smartmontools/drivedb.h",
+        L"https://sourceforge.net/p/smartmontools/code/HEAD/tree/trunk/smartmontools/drivedb.h?format=raw",
+        L"https://raw.githubusercontent.com/mirror/smartmontools/master/drivedb.h"}});
+    return v;
+}
+
+// Скачивает файл через PowerShell (так же, как обновление сокетов: используются системные настройки сети и прокси).
+static bool drvDownload(const S& url, const fs::path& dest, S& err) {
+    S ps = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+           L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } "
+           L"$u='" + escapePsSingleQuote(url) + L"'; $f='" + escapePsSingleQuote(dest.wstring()) + L"'; "
+           L"try { "
+           L"  $hdr=@{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) pcbase-hddssd-updater' }; "
+           L"  Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 600 -Headers $hdr -OutFile $f; "
+           L"  Write-Output ('OK:' + (Get-Item -LiteralPath $f).Length) "
+           L"} catch { "
+           L"  $d = $_.Exception.Message; "
+           L"  if ($_.Exception.InnerException) { $d += ' | ' + $_.Exception.InnerException.Message } "
+           L"  Write-Output ('ERR:' + $d); exit 1 "
+           L"}";
+    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
+    S out;
+    bool ok = runHiddenCapture(cmd, 660000, CP_UTF8, out);
+    S errDetail;
+    bool gotOk = false;
+    wistringstream lss(out);
+    S ln;
+    while (getline(lss, ln)) {
+        if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
+        if (ln.rfind(L"OK:", 0) == 0) gotOk = true;
+        else if (ln.rfind(L"ERR:", 0) == 0) errDetail = trim(ln.substr(4));
+    }
+    if (gotOk && ok) return true;
+    err = !errDetail.empty() ? errDetail
+          : (trim(out).empty() ? L"PowerShell вернул ошибку без текста (возможен таймаут или блокировка запуска)" : clean(out));
+    return false;
+}
+
+struct DrvUpdateResult {
+    int okCount = 0, total = 0;
+    long long models = 0, patterns = 0;
+    S summary;
+    vector<S> errors;
+};
+
+static DrvUpdateResult updateDriveDbFromWeb(HWND hw) {
+    DrvUpdateResult res;
+    error_code ec;
+    appendDrvLog(L"=== Начало обновления базы HDD/SSD hddssd.sqlite3 ===");
+    appendDrvLog(L"Файл БД: " + fs::absolute(DRVDBFILE, ec).wstring());
+
+    sqlite3* h = nullptr;
+    if (sqlite3_open16(DRVDBFILE, &h) != SQLITE_OK || !h) {
+        if (h) sqlite3_close(h);
+        res.summary = L"Не удалось открыть hddssd.sqlite3 рядом с программой (проверьте права на запись в папку).";
+        appendDrvLog(L"ОШИБКА: " + res.summary);
+        return res;
+    }
+    sqlite3_busy_timeout(h, 5000);
+    drvDbEnsureSchema(h);
+
+    vector<DrvSourceDef> srcs = drvSources();
+    res.total = (int)srcs.size();
+    const string stamp = toUtf8(nowFullStr());
+    fs::path tmpDir = fs::temp_directory_path(ec);
+
+    for (size_t i = 0; i < srcs.size(); i++) {
+        const DrvSourceDef& sd = srcs[i];
+        PostMessageW(hw, WM_STATUS, 0, (LPARAM) new S(L"База HDD/SSD: " + to_wstring(i + 1) + L" / " + to_wstring(srcs.size()) + L" — " + sd.name + L"..."));
+        PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)srcs.size());
+        appendDrvLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(srcs.size()) + L"] Источник: " + sd.name);
+
+        bool got = false;
+        S lastErr;
+        for (const S& url : sd.urls) {
+            appendDrvLog(L"  Запрос: " + url);
+            fs::path tmp = tmpDir / (L"pcbase_hddssd_" + to_wstring(GetCurrentProcessId()) + L"_" + to_wstring(i) + L".tmp");
+            S err;
+            if (!drvDownload(url, tmp, err)) {
+                lastErr = err;
+                appendDrvLog(L"  ОШИБКА загрузки: " + err);
+                fs::remove(tmp, ec);
+                continue;
+            }
+            string text;
+            {
+                ifstream f(tmp, ios::binary);
+                stringstream ss;
+                ss << f.rdbuf();
+                text = ss.str();
+            }
+            fs::remove(tmp, ec);
+            appendDrvLog(L"  Получено байт: " + to_wstring(text.size()));
+
+            string dbErr;
+            bool stored = false;
+            if (sd.patterns) {
+                vector<DrvPat> pats;
+                size_t n = drvParseSmartDrivedb(text, pats);
+                if (n < 100) {
+                    lastErr = L"в файле не найдено шаблонов drivedb.h (получено " + to_wstring(n) + L")";
+                    appendDrvLog(L"  ОШИБКА разбора: " + lastErr);
+                    continue;
+                }
+                stored = drvDbReplacePatterns(h, toUtf8(sd.name), toUtf8(url), pats, stamp, dbErr);
+                if (stored) appendDrvLog(L"  Записано шаблонов: " + to_wstring(n));
+            } else {
+                vector<DrvRec> recs;
+                size_t n = drvParseLinuxhw(text, sd.type.c_str(), sd.iface.c_str(), toUtf8(sd.name).c_str(), sd.prio, recs);
+                if (n < 100) {
+                    lastErr = L"в файле не найдено моделей (получено " + to_wstring(n) + L"), возможно изменился формат источника";
+                    appendDrvLog(L"  ОШИБКА разбора: " + lastErr);
+                    continue;
+                }
+                stored = drvDbReplaceModels(h, toUtf8(sd.name), toUtf8(url), recs, stamp, dbErr);
+                if (stored) appendDrvLog(L"  Записано моделей: " + to_wstring(n));
+            }
+            if (!stored) {
+                lastErr = L"ошибка записи в SQLite: " + drvAscii(dbErr);
+                appendDrvLog(L"  ОШИБКА: " + lastErr);
+                continue;
+            }
+            got = true;
+            break;
+        }
+        if (got) res.okCount++;
+        else res.errors.push_back(sd.name + L": " + lastErr);
+    }
+
+    // итоговые числа из самой базы
+    auto scalar = [&](const char* sql) {
+        long long v = 0;
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(h, sql, -1, &st, nullptr) == SQLITE_OK) {
+            if (sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+            sqlite3_finalize(st);
+        }
+        return v;
+    };
+    res.models = scalar("SELECT COUNT(DISTINCT key) FROM drive_model");
+    res.patterns = scalar("SELECT COUNT(*) FROM drive_pattern");
+    sqlite3_close(h);
+
+    PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)srcs.size(), (LPARAM)srcs.size());
+    res.summary = L"База HDD/SSD: источников обновлено " + to_wstring(res.okCount) + L" из " + to_wstring(res.total) +
+                  L"; в базе моделей " + to_wstring(res.models) + L", шаблонов семейств " + to_wstring(res.patterns) + L".";
+    appendDrvLog(L"Итог: " + res.summary);
+    appendDrvLog(L"=== Завершение обновления базы HDD/SSD ===");
+    return res;
+}
+
 // Разрядность ОС (x86 или x64) из текста строки репорта: ищем отдельное слово x64 / x86 / x32 / x86_64
 // (например «ACPI x64-based PC» или «…-x64»). x32 и x86 - одно и то же, выводим x86.
 static bool isAsciiAlnum(wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'); }
@@ -1299,7 +2010,7 @@ Pc parseReport(const fs::path& path) {
     S sect, sub;
     int ramSlots = 0;
     struct Dk { S model, size, iface, dtype; };
-    vector<Dk> disks;
+    vector<Dk> disks, storageDisks;   // storageDisks - из раздела «Хранение данных»
     vector<S> gpuM, gpuV, aspiNvme, ddrFound, detectedDiskTypes;
     vector<Mon> mons;
     map<S, S> ataType, diskTypeByKey;
@@ -1429,6 +2140,18 @@ Pc parseReport(const fs::path& path) {
                 size_t p = val.rfind(L'(');
                 if (p != S::npos && val.back() == L')') m.diag = val.substr(p + 1, val.size() - p - 2);
             }
+        } else if ((has(sect, L"хранение данных") || has(sect, L"физические диски") || has(sect, L"storage")) &&
+                   K(L"Дисковый накопитель")) {
+            // раздел «Хранение данных»: «Дисковый накопитель  модель (объём, интерфейс)»
+            S n, d; splitParen(val, n, d);
+            S size, iface, dt = classifyHddOrSsd(val);
+            for (auto& part : splitBy(d, L',')) {
+                if (dt.empty()) dt = classifyHddOrSsd(part);
+                if (size.empty() && (has(part, L"ГБ") || has(part, L"ТБ") || has(part, L"МБ") || has(part, L"GB") || has(part, L"TB"))) size = part;
+                else if (has(part, L"sata") || has(part, L"pci") || has(part, L"nvme") || has(part, L"usb") ||
+                         has(part, L"scsi") || has(part, L"sas") || has(part, L"ide")) iface = diskIface(part);
+            }
+            if (!trim(n).empty()) storageDisks.push_back({n, size, iface, dt});
         } else if (sect == L"ATA") {
             if (K(L"Тип устройства") && !ataModel.empty() && !ataGot) {
                 ataType[ataModel] = ataIface(val);
@@ -1456,6 +2179,7 @@ Pc parseReport(const fs::path& path) {
     }
 
     vector<S> mm, md, ms, dm, ds, di, dtList;
+    if (disks.empty() && !storageDisks.empty()) disks = storageDisks;   // в «Суммарной информации» дисков нет - берём из «Хранения данных»
     for (auto& m : mons) { mm.push_back(m.model.empty() ? m.name : m.model); md.push_back(m.diag); ms.push_back(m.sn); }
     for (auto& d : disks) {
         dm.push_back(d.model);
@@ -1463,7 +2187,8 @@ Pc parseReport(const fs::path& path) {
         S ifc = resolveIface(d.iface, d.model, ataType, aspiNvme);
         di.push_back(ifc);
 
-        S dt = d.dtype;
+        S dt = drvTypeForModel(d.model);   // сначала ищем модель в базе HDD/SSD (hddssd.sqlite3)
+        if (dt.empty()) dt = d.dtype;      // не найдена - определяем по признакам из репорта
         S nm = normKey(d.model);
         if (dt.empty() && !nm.empty()) {
             auto it = diskTypeByKey.find(nm);
@@ -2508,7 +3233,7 @@ S queryPcUptime(const S& pcName) {
 
 // ---------- GUI и многопараметровые чекбокс-фильтры ----------
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
-       ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_UPD_SOCKETS,
+       ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_UPD_SOCKETS, ID_UPD_DRIVES,
        ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT,
        ID_FLT_COL1 = 150, ID_FLT_BTN1, ID_FLT_COL2, ID_FLT_BTN2, ID_FLT_COL3, ID_FLT_BTN3, ID_FLT_RESET,
        ID_EDIT0 = 200 };
@@ -2527,7 +3252,7 @@ struct MultiFilterState {
 HWND hMain, hList, hReports, hScript, hSearch, hInfo, hStatus, hEd[9], lblEd[9];
 HWND lblRep, lblScr, lblSearch, grpEdit, grpInfo, chkConsole, lblHint, hProg;
 HWND hFltCol[3], hFltBtn[3], btnFltReset;
-HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnSave, btnAdd, btnDel;
+HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnUpdDrives, btnSave, btnAdd, btnDel;
 HFONT gFont;
 bool busy = false, inRefresh = false, sortAsc = true;
 int sortCol = 0;
@@ -2594,7 +3319,7 @@ void setProgress(size_t pos, size_t mx) {
 }
 void setBusy(bool b) {
     busy = b;
-    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnAdd, btnDel})
+    for (HWND h : {btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnUpdDrives, btnAdd, btnDel})
         EnableWindow(h, !b);
     ShowWindow(hProg, b ? SW_SHOW : SW_HIDE);
     if (b) setProgress(0, 1);
@@ -3055,6 +3780,7 @@ void layout(int w, int h) {
     MoveWindow(btnImportFile, 875, 74, 160, 26, TRUE);
     MoveWindow(btnExport, 1040, 74, 95, 26, TRUE);
     MoveWindow(btnUpdSockets, 1140, 74, 135, 26, TRUE);
+    MoveWindow(btnUpdDrives, 1280, 74, 175, 26, TRUE);
 
     MoveWindow(lblSearch, m, 108, 45, 20, TRUE);
     MoveWindow(hSearch, 56, 105, 165, 23, TRUE);
@@ -3283,6 +4009,10 @@ void socketsUpdateWorker(HWND hw) {
     auto* res = new SocketWebUpdateResult(updateSocketsFromWeb(hw));
     PostMessageW(hw, WM_SOCKETS_DONE, 0, (LPARAM)res);
 }
+void drvUpdateWorker(HWND hw) {
+    auto* res = new DrvUpdateResult(updateDriveDbFromWeb(hw));
+    PostMessageW(hw, WM_DRVDB_DONE, 0, (LPARAM)res);
+}
 
 void startReport(const vector<S>& hosts) {
     syncCfg();
@@ -3321,6 +4051,13 @@ void doUpdateSockets() {
     setStatus(L"Обновление базы сокетов sockets.sqlite3 из интернета...");
     setProgress(0, 1);
     thread(socketsUpdateWorker, hMain).detach();
+}
+void doUpdateDriveDb() {
+    if (busy) return;
+    setBusy(true);
+    setStatus(L"Обновление базы HDD/SSD hddssd.sqlite3 из интернета...");
+    setProgress(0, 1);
+    thread(drvUpdateWorker, hMain).detach();
 }
 void startPingWithOptions(const vector<S>& names, bool chainUptime, bool silent) {
     if (names.empty()) return;
@@ -3745,6 +4482,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         btnExport = mkBtn(L"Экспорт...", ID_EXPORT);
         btnImportFile = mkBtn(L"Импорт (xlsx/xls/csv/txt)...", ID_IMPORT_FILE);
         btnUpdSockets = mkBtn(L"Обновить сокеты", ID_UPD_SOCKETS);
+        btnUpdDrives = mkBtn(L"Обновить базу HDD/SSD", ID_UPD_DRIVES);
         chkConsole = mk(L"BUTTON", L"Репорт в окне консоли", BS_AUTOCHECKBOX | WS_TABSTOP, ID_CONSOLE);
         lblSearch = mkLbl(L"Поиск:");
         hSearch = mkEdit(ID_SEARCH);
@@ -3810,7 +4548,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_GETMINMAXINFO: {
         auto* mm = (MINMAXINFO*)lp;
-        mm->ptMinTrackSize.x = 1285;
+        mm->ptMinTrackSize.x = 1460;
         mm->ptMinTrackSize.y = 640;
         return 0;
     }
@@ -3870,6 +4608,7 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_EXPORT: doExport(); break;
         case ID_IMPORT_FILE: doImportFile(); break;
         case ID_UPD_SOCKETS: doUpdateSockets(); break;
+        case ID_UPD_DRIVES: doUpdateDriveDb(); break;
         case ID_COPY_CELL: {
             HWND f = GetFocus();
             if (f && f != hList) SendMessageW(f, WM_COPY, 0, 0); else doCopyCell();
@@ -4019,6 +4758,25 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         delete r;
         return 0;
     }
+    case WM_DRVDB_DONE: {
+        auto* r = (DrvUpdateResult*)lp;
+        drvReloadCache();
+        int changed = recalcDiskTypesFromDrvDb();
+        setBusy(false);
+        refreshList();
+        S msg = r->summary;
+        if (changed > 0) msg += L" Тип диска обновлён у ПК: " + to_wstring(changed) + L".";
+        setStatus(clean(msg));
+        if (!r->errors.empty()) {
+            S t = L"Не все источники базы HDD/SSD удалось загрузить:\n";
+            for (auto& e : r->errors) t += L"\n" + e;
+            error_code ec;
+            t += L"\n\nПодробности в журнале: " + fs::absolute(DRVLOGFILE, ec).wstring();
+            info(t);
+        }
+        delete r;
+        return 0;
+    }
     case WM_REPORT_PROGRESS:
         setProgress((size_t)wp, (size_t)lp);
         return 0;
@@ -4102,6 +4860,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     }
     loadDb();
     migrateOldTsv();
+    drvReloadCache();   // база HDD/SSD (hddssd.sqlite3): при отсутствии файла создаётся пустая
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
@@ -4112,8 +4871,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     wc.hIcon = LoadIcon(0, IDI_APPLICATION);
     RegisterClassW(&wc);
 
-    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 1320, h = 760;
-    if (cfg.winW >= 1285 && cfg.winH >= 640) {
+    int x = CW_USEDEFAULT, y = CW_USEDEFAULT, w = 1460, h = 760;
+    if (cfg.winW >= 1460 && cfg.winH >= 640) {
         w = cfg.winW; h = cfg.winH;
         RECT rc = {cfg.winX, cfg.winY, cfg.winX + cfg.winW, cfg.winY + cfg.winH};
         if (MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) { x = cfg.winX; y = cfg.winY; }
@@ -4122,6 +4881,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
                               x, y, w, h, 0, 0, hi, 0);
     ShowWindow(hw, cfg.winMax ? SW_SHOWMAXIMIZED : show);
     refreshList();
+    if (drvCacheModels() == 0) setStatus(L"База HDD/SSD пуста: нажмите «Обновить базу HDD/SSD», чтобы загрузить модели из интернета.");
 
     ACCEL acc[] = {
         {FVIRTKEY | FCONTROL, 'N', ID_ADD},          {FVIRTKEY | FCONTROL, 'F', ID_FOCUS_SEARCH},
