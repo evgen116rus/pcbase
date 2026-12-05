@@ -35,7 +35,7 @@ typedef wstring S;
 enum { F_DEPT, F_FIO, F_POS, F_LOC, F_PHONE, F_INV, F_SERIAL, F_NOTE,              // вводятся вручную
        F_NAME, F_IP, F_UPTIME, F_CPU, F_SOCKET, F_MB, F_RAMTYPE, F_RAMSIZE, F_RAMFREQ, F_RAMSLOTS,
        F_DISKIF, F_DISKMODEL, F_DISKTYPE, F_DISKSIZE, F_DISKCNT, F_GPU, F_VRAM,
-       F_MONMODEL, F_MONDIAG, F_MONSN, F_OS, F_OSBUILD,                           // из репорта / ping
+       F_MONMODEL, F_MONDIAG, F_MONSN, F_OS, F_OSBIT, F_OSBUILD,                           // из репорта / ping
        F_PING, F_DATE, F_FILE, NF };
 
 static const wchar_t* LBL[NF] = {
@@ -45,7 +45,7 @@ static const wchar_t* LBL[NF] = {
     L"Материнская плата", L"ОЗУ: тип", L"ОЗУ: объём", L"ОЗУ: частота", L"ОЗУ: занято слотов",
     L"Диски: подключение", L"Диски: модель", L"Тип диска", L"Диски: объём", L"Диски: кол-во",
     L"Видеокарта: модель", L"Видеокарта: память",
-    L"Монитор: модель", L"Монитор: диагональ", L"Монитор: сер. №", L"ОС", L"Версия и сборка ОС",
+    L"Монитор: модель", L"Монитор: диагональ", L"Монитор: сер. №", L"ОС", L"Разрядность ОС", L"Версия и сборка ОС",
     L"Последний ping", L"Дата репорта", L"Файл репорта"
 };
 
@@ -56,7 +56,7 @@ static const int COLW[NF] = {
     220, 70, 80, 90, 90,
     150, 280, 95, 150, 85,
     200, 100,
-    150, 90, 120, 220, 190,
+    150, 90, 120, 220, 105, 190,
     150, 120, 220
 };
 
@@ -67,7 +67,7 @@ static const char* COLN[NF] = {
     "mb", "ramtype", "ramsize", "ramfreq", "ramslots",
     "diskif", "diskmodel", "disktype", "disksize", "diskcnt",
     "gpu", "vram",
-    "monmodel", "mondiag", "monsn", "os", "osbuild",
+    "monmodel", "mondiag", "monsn", "os", "osbit", "osbuild",
     "ping", "date", "file"
 };
 
@@ -1274,6 +1274,25 @@ S osVersionBuild(const S& full, const S& productHint = L"") {
 }
 struct Mon { S model, name, diag, sn; };
 
+// Разрядность ОС (x86 или x64) из текста строки репорта: ищем отдельное слово x64 / x86 / x32 / x86_64
+// (например «ACPI x64-based PC» или «…-x64»). x32 и x86 - одно и то же, выводим x86.
+static bool isAsciiAlnum(wchar_t c) { return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'); }
+static S osBitnessFromText(const S& text) {
+    S s = lower(text);
+    for (size_t pos = s.find(L'x'); pos != S::npos; pos = s.find(L'x', pos + 1)) {
+        if (pos > 0 && isAsciiAlnum(s[pos - 1])) continue;
+        size_t e = pos + 1;
+        while (e < s.size() && s[e] >= L'0' && s[e] <= L'9') e++;
+        S num = s.substr(pos + 1, e - pos - 1);
+        if (num.empty()) continue;
+        if (e < s.size() && isAsciiAlnum(s[e])) continue;
+        if (num == L"64") return L"x64";
+        if (num == L"86") return s.compare(e, 3, L"_64") == 0 ? L"x64" : L"x86";
+        if (num == L"32") return L"x86";
+    }
+    return L"";
+}
+
 Pc parseReport(const fs::path& path) {
     Pc r(NF);
     wistringstream ss(decode(readFile(path))); S line;
@@ -1285,12 +1304,23 @@ Pc parseReport(const fs::path& path) {
     vector<Mon> mons;
     map<S, S> ataType, diskTypeByKey;
     S ataModel, osFull, osAlt;
+    S bitComp, bitModule;   // разрядность ОС: по «Тип компьютера» и по «Тестовый модуль»
     bool ataGot = false;
 
     while (getline(ss, line)) {
         S t = trim(line);
         if (t.empty()) continue;
         collectDdrTokens(t, ddrFound);
+
+        {   // разрядность ОС: «Тип компьютера ACPI x64-based PC» и «Тестовый модуль …-x64»
+            size_t a0 = t.find_first_not_of(L" \t|");
+            S tt = lower(a0 == S::npos ? S() : t.substr(a0));
+            auto starts = [&](const wchar_t* key) { size_t n = wcslen(key); return tt.compare(0, n, key) == 0; };
+            if (bitComp.empty() && (starts(L"тип компьютера") || starts(L"computer type")))
+                bitComp = osBitnessFromText(tt.substr(starts(L"тип компьютера") ? wcslen(L"тип компьютера") : wcslen(L"computer type")));
+            else if (bitModule.empty() && (starts(L"тестовый модуль") || starts(L"benchmark module")))
+                bitModule = osBitnessFromText(tt.substr(starts(L"тестовый модуль") ? wcslen(L"тестовый модуль") : wcslen(L"benchmark module")));
+        }
 
         if (t.rfind(L"--------[", 0) == 0) {
             size_t a = t.find(L"[ "), b = t.find(L" ]");
@@ -1458,6 +1488,7 @@ Pc parseReport(const fs::path& path) {
     }
 
     r[F_OSBUILD] = osVersionBuild(!osFull.empty() ? osFull : osAlt, r[F_OS]);
+    r[F_OSBIT] = !bitComp.empty() ? bitComp : bitModule;
 
     S dbSock = lookupSocketInDb(r[F_CPU]);
     r[F_SOCKET] = !dbSock.empty() ? dbSock : fallbackSocketFromCpu(r[F_CPU]);
@@ -1778,59 +1809,489 @@ bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& e
     return true;
 }
 
-bool exportToExcelFile(const fs::path& destPath, S& errMsg) {
-    wchar_t tmpDir[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, tmpDir)) { errMsg = L"Не удалось получить временную папку."; return false; }
-    fs::path tmpCsv = fs::path(tmpDir) / (L"pcbase_exp_" + to_wstring(GetTickCount()) + L".csv");
+// ---------- запись таблицы в .xlsx и .xls без Microsoft Excel ----------
+// Файлы собираются напрямую: ZIP+XML для .xlsx и BIFF8 внутри контейнера OLE для .xls.
+// Поэтому Excel на компьютере не нужен, а запись не зависит от версии и языка Office.
+typedef vector<unsigned char> XBytes;
+static void xp16(XBytes& b, unsigned v) { b.push_back((unsigned char)(v & 0xFF)); b.push_back((unsigned char)((v >> 8) & 0xFF)); }
+static void xp32(XBytes& b, unsigned v) { xp16(b, v & 0xFFFFu); xp16(b, (v >> 16) & 0xFFFFu); }
+static void xpRaw(XBytes& b, const void* p, size_t n) { const unsigned char* c = (const unsigned char*)p; b.insert(b.end(), c, c + n); }
+static void xpStr(XBytes& b, const string& s) { xpRaw(b, s.data(), s.size()); }
 
-    S t;
-    t += L"\"№\"";
-    for (int c = 0; c < NF; c++) t += L";\"" + S(LBL[c]) + L"\"";
-    t += L"\r\n";
-    for (size_t r = 0; r < db.size(); r++) {
-        t += L"\"" + to_wstring(r + 1) + L"\"";
-        for (int c = 0; c < NF; c++) {
-            S q;
-            for (wchar_t ch : db[r][c]) { if (ch == L'"') q += L'"'; q += ch; }
-            t += L";\"" + q + L"\"";
+static unsigned xCrc32(const unsigned char* p, size_t n) {
+    static unsigned tbl[256];
+    static bool ready = false;
+    if (!ready) {
+        for (unsigned i = 0; i < 256; i++) {
+            unsigned c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            tbl[i] = c;
         }
-        t += L"\r\n";
+        ready = true;
+    }
+    unsigned c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) c = tbl[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+// Текст ячейки: без символов, недопустимых в XML/Excel; переводы строк - только LF.
+static S xCellText(const S& s, size_t maxLen) {
+    S o;
+    o.reserve(min<size_t>(s.size(), maxLen));
+    for (wchar_t ch : s) {
+        if (ch == L'\r') continue;
+        if (ch < 0x20 && ch != L'\t' && ch != L'\n') continue;
+        if (ch == 0xFFFE || ch == 0xFFFF) continue;
+        o += ch;
+        if (o.size() >= maxLen) break;
+    }
+    return o;
+}
+static string xXml(const S& s) {
+    S o;
+    o.reserve(s.size() + 16);
+    for (wchar_t ch : s) {
+        if (ch == L'&') o += L"&amp;";
+        else if (ch == L'<') o += L"&lt;";
+        else if (ch == L'>') o += L"&gt;";
+        else o += ch;
+    }
+    return toUtf8(o);
+}
+static string xColName(int c) {
+    string s;
+    for (c++; c > 0; c = (c - 1) / 26) s.insert(s.begin(), (char)('A' + (c - 1) % 26));
+    return s;
+}
+static bool xAllDigits(const S& s) {
+    if (s.empty() || s.size() > 9) return false;
+    for (wchar_t ch : s) if (ch < L'0' || ch > L'9') return false;
+    return true;
+}
+// Ширина столбца в символах: по самой длинной строке содержимого, в разумных пределах.
+static vector<int> xColWidths(const vector<vector<S>>& rows, size_t ncols) {
+    vector<int> w(ncols, 8);
+    for (const auto& r : rows) {
+        for (size_t c = 0; c < ncols && c < r.size(); c++) {
+            size_t best = 0, cur = 0;
+            for (wchar_t ch : r[c]) { if (ch == L'\n') { best = max<size_t>(best, cur); cur = 0; } else cur++; }
+            best = max<size_t>(best, cur);
+            w[c] = max<int>(w[c], (int)min<size_t>(best + 2, 60));
+        }
+    }
+    return w;
+}
+
+// ---------- .xlsx (Office Open XML в ZIP без сжатия) ----------
+static bool xZipWrite(const fs::path& dest, const vector<pair<string, string>>& parts, S& err) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    unsigned dosTime = (unsigned)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
+    unsigned dosDate = (unsigned)(((max<int>(st.wYear, 1980) - 1980) << 9) | (st.wMonth << 5) | st.wDay);
+
+    XBytes out, cd;
+    for (const auto& pt : parts) {
+        const string& name = pt.first; const string& data = pt.second;
+        unsigned crc = xCrc32((const unsigned char*)data.data(), data.size());
+        unsigned off = (unsigned)out.size();
+        xp32(out, 0x04034B50u); xp16(out, 20); xp16(out, 0x0800); xp16(out, 0);
+        xp16(out, dosTime); xp16(out, dosDate);
+        xp32(out, crc); xp32(out, (unsigned)data.size()); xp32(out, (unsigned)data.size());
+        xp16(out, (unsigned)name.size()); xp16(out, 0);
+        xpStr(out, name); xpStr(out, data);
+
+        xp32(cd, 0x02014B50u); xp16(cd, 20); xp16(cd, 20); xp16(cd, 0x0800); xp16(cd, 0);
+        xp16(cd, dosTime); xp16(cd, dosDate);
+        xp32(cd, crc); xp32(cd, (unsigned)data.size()); xp32(cd, (unsigned)data.size());
+        xp16(cd, (unsigned)name.size()); xp16(cd, 0); xp16(cd, 0); xp16(cd, 0); xp16(cd, 0);
+        xp32(cd, 0); xp32(cd, off);
+        xpStr(cd, name);
+    }
+    unsigned cdOff = (unsigned)out.size();
+    xpRaw(out, cd.data(), cd.size());
+    xp32(out, 0x06054B50u); xp16(out, 0); xp16(out, 0);
+    xp16(out, (unsigned)parts.size()); xp16(out, (unsigned)parts.size());
+    xp32(out, (unsigned)cd.size()); xp32(out, cdOff); xp16(out, 0);
+
+    ofstream f(dest, ios::binary | ios::trunc);
+    if (!f) { err = L"Не удалось создать файл (проверьте путь и права, возможно файл открыт в другой программе)."; return false; }
+    f.write((const char*)out.data(), (streamsize)out.size());
+    f.close();
+    if (!f) { err = L"Не удалось записать файл на диск."; return false; }
+    return true;
+}
+
+static bool writeXlsx(const fs::path& dest, const vector<vector<S>>& rows, S& err) {
+    size_t ncols = 0;
+    for (const auto& r : rows) ncols = max<size_t>(ncols, r.size());
+    if (rows.empty() || ncols == 0) { err = L"Нет данных для экспорта."; return false; }
+    if (ncols > 16384 || rows.size() > 1048576) { err = L"Слишком большая таблица для формата .xlsx."; return false; }
+
+    const string lastCell = xColName((int)ncols - 1) + to_string(rows.size());
+    vector<int> widths = xColWidths(rows, ncols);
+
+    string sh;
+    sh.reserve(rows.size() * ncols * 40 + 4096);
+    sh += "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+          "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">";
+    sh += "<dimension ref=\"A1:" + lastCell + "\"/>";
+    sh += "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\">"
+          "<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>"
+          "<selection pane=\"bottomLeft\" activeCell=\"A2\" sqref=\"A2\"/></sheetView></sheetViews>";
+    sh += "<sheetFormatPr defaultRowHeight=\"15\"/><cols>";
+    for (size_t c = 0; c < ncols; c++)
+        sh += "<col min=\"" + to_string(c + 1) + "\" max=\"" + to_string(c + 1) + "\" width=\"" + to_string(widths[c]) + "\" customWidth=\"1\"/>";
+    sh += "</cols><sheetData>";
+    for (size_t r = 0; r < rows.size(); r++) {
+        sh += "<row r=\"" + to_string(r + 1) + "\">";
+        for (size_t c = 0; c < ncols && c < rows[r].size(); c++) {
+            S v = xCellText(rows[r][c], 32767);
+            if (v.empty()) continue;
+            string ref = xColName((int)c) + to_string(r + 1);
+            if (r > 0 && c == 0 && xAllDigits(v)) {
+                sh += "<c r=\"" + ref + "\"><v>" + toUtf8(v) + "</v></c>";
+            } else {
+                int style = (r == 0) ? 1 : (v.find(L'\n') != S::npos ? 2 : 0);
+                sh += "<c r=\"" + ref + "\"" + (style ? " s=\"" + to_string(style) + "\"" : string()) +
+                      " t=\"inlineStr\"><is><t xml:space=\"preserve\">" + xXml(v) + "</t></is></c>";
+            }
+        }
+        sh += "</row>";
+    }
+    sh += "</sheetData><autoFilter ref=\"A1:" + lastCell + "\"/></worksheet>";
+
+    const string xmlHead = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
+    vector<pair<string, string>> parts;
+    parts.push_back({"[Content_Types].xml", xmlHead +
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+        "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"
+        "</Types>"});
+    parts.push_back({"_rels/.rels", xmlHead +
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+        "</Relationships>"});
+    parts.push_back({"xl/workbook.xml", xmlHead +
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" "
+        "xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+        "<bookViews><workbookView xWindow=\"0\" yWindow=\"0\" windowWidth=\"28800\" windowHeight=\"15000\"/></bookViews>"
+        "<sheets><sheet name=\"" + toUtf8(L"Компьютеры") + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"
+        "<definedNames><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">'" + toUtf8(L"Компьютеры") +
+        "'!$A$1:$" + xColName((int)ncols - 1) + "$" + to_string(rows.size()) + "</definedName></definedNames>"
+        "</workbook>"});
+    parts.push_back({"xl/_rels/workbook.xml.rels", xmlHead +
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+        "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+        "</Relationships>"});
+    parts.push_back({"xl/styles.xml", xmlHead +
+        "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>"
+        "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font></fonts>"
+        "<fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>"
+        "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE7E6E6\"/><bgColor indexed=\"64\"/></patternFill></fill></fills>"
+        "<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border>"
+        "<border><left/><right/><top/><bottom style=\"thin\"><color auto=\"1\"/></bottom><diagonal/></border></borders>"
+        "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+        "<cellXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+        "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"/>"
+        "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf></cellXfs>"
+        "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>"
+        "</styleSheet>"});
+    parts.push_back({"xl/worksheets/sheet1.xml", sh});
+    return xZipWrite(dest, parts, err);
+}
+
+// ---------- .xls (BIFF8 внутри контейнера OLE) ----------
+// Постоянные части книги (шрифты, стили, параметры листа) взяты из эталонного файла,
+// который без замечаний открывается в Excel; меняются только данные, ширины и таблица строк.
+static const unsigned char XLS_GLOBALS[956] = {
+    0x09,0x08,0x10,0x00,0x00,0x06,0x05,0x00,0xBB,0x0D,0xCC,0x07,0x00,0x00,0x00,0x00,
+    0x06,0x00,0x00,0x00,0xE1,0x00,0x02,0x00,0xB0,0x04,0xC1,0x00,0x02,0x00,0x00,0x00,
+    0xE2,0x00,0x00,0x00,0x5C,0x00,0x70,0x00,0x4E,0x6F,0x6E,0x65,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,
+    0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x20,0x42,0x00,0x02,0x00,0xB0,0x04,0x61,0x01,
+    0x02,0x00,0x00,0x00,0x3D,0x01,0x02,0x00,0x01,0x00,0x9C,0x00,0x02,0x00,0x0E,0x00,
+    0x19,0x00,0x02,0x00,0x00,0x00,0x12,0x00,0x02,0x00,0x00,0x00,0x63,0x00,0x02,0x00,
+    0x00,0x00,0x13,0x00,0x02,0x00,0x00,0x00,0xAF,0x01,0x02,0x00,0x00,0x00,0xBC,0x01,
+    0x02,0x00,0x00,0x00,0x40,0x00,0x02,0x00,0x00,0x00,0x8D,0x00,0x02,0x00,0x00,0x00,
+    0x3D,0x00,0x12,0x00,0xE0,0x01,0x5A,0x00,0xCF,0x3F,0x4E,0x2A,0x38,0x00,0x00,0x00,
+    0x00,0x00,0x01,0x00,0x58,0x02,0x22,0x00,0x02,0x00,0x00,0x00,0x0E,0x00,0x02,0x00,
+    0x01,0x00,0xB7,0x01,0x02,0x00,0x00,0x00,0xDA,0x00,0x02,0x00,0x00,0x00,0x31,0x00,
+    0x15,0x00,0xC8,0x00,0x00,0x00,0xFF,0x7F,0x90,0x01,0x00,0x00,0x00,0x00,0x01,0x00,
+    0x05,0x00,0x41,0x72,0x69,0x61,0x6C,0x31,0x00,0x15,0x00,0xC8,0x00,0x00,0x00,0xFF,
+    0x7F,0x90,0x01,0x00,0x00,0x00,0x00,0x01,0x00,0x05,0x00,0x41,0x72,0x69,0x61,0x6C,
+    0x31,0x00,0x15,0x00,0xC8,0x00,0x00,0x00,0xFF,0x7F,0x90,0x01,0x00,0x00,0x00,0x00,
+    0x01,0x00,0x05,0x00,0x41,0x72,0x69,0x61,0x6C,0x31,0x00,0x15,0x00,0xC8,0x00,0x00,
+    0x00,0xFF,0x7F,0x90,0x01,0x00,0x00,0x00,0x00,0x01,0x00,0x05,0x00,0x41,0x72,0x69,
+    0x61,0x6C,0x31,0x00,0x15,0x00,0xC8,0x00,0x00,0x00,0xFF,0x7F,0x90,0x01,0x00,0x00,
+    0x00,0x00,0x01,0x00,0x05,0x00,0x41,0x72,0x69,0x61,0x6C,0x31,0x00,0x15,0x00,0xC8,
+    0x00,0x00,0x00,0xFF,0x7F,0x90,0x01,0x00,0x00,0x00,0x00,0x01,0x00,0x05,0x00,0x41,
+    0x72,0x69,0x61,0x6C,0x31,0x00,0x15,0x00,0xC8,0x00,0x01,0x00,0xFF,0x7F,0xBC,0x02,
+    0x00,0x00,0x00,0x00,0x01,0x00,0x05,0x00,0x41,0x72,0x69,0x61,0x6C,0x31,0x00,0x15,
+    0x00,0xC8,0x00,0x00,0x00,0xFF,0x7F,0x90,0x01,0x00,0x00,0x00,0x00,0x01,0x00,0x05,
+    0x00,0x41,0x72,0x69,0x61,0x6C,0x1E,0x04,0x0C,0x00,0xA4,0x00,0x07,0x00,0x00,0x47,
+    0x65,0x6E,0x65,0x72,0x61,0x6C,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,
+    0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x06,0x00,0xA4,0x00,0xF5,0xFF,0x20,0x00,0x00,0xF4,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x06,0x00,0xA4,0x00,0x01,0x00,
+    0x20,0x00,0x00,0xF8,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,
+    0x14,0x00,0x07,0x00,0xA4,0x00,0x01,0x00,0x20,0x00,0x00,0xF8,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0xC0,0x20,0xE0,0x00,0x14,0x00,0x08,0x00,0xA4,0x00,0x01,0x00,
+    0x20,0x00,0x00,0xF8,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x20,0x93,0x02,
+    0x04,0x00,0x00,0x80,0x00,0xFF,0x60,0x01,0x02,0x00,0x01,0x00,
+};
+static const unsigned char XLS_SHEET_HEAD[88] = {
+    0x09,0x08,0x10,0x00,0x00,0x06,0x10,0x00,0xBB,0x0D,0xCC,0x07,0x00,0x00,0x00,0x00,
+    0x06,0x00,0x00,0x00,0x0D,0x00,0x02,0x00,0x01,0x00,0x0C,0x00,0x02,0x00,0x64,0x00,
+    0x0F,0x00,0x02,0x00,0x01,0x00,0x11,0x00,0x02,0x00,0x00,0x00,0x10,0x00,0x08,0x00,
+    0xFC,0xA9,0xF1,0xD2,0x4D,0x62,0x50,0x3F,0x5F,0x00,0x02,0x00,0x00,0x00,0x80,0x00,
+    0x08,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x25,0x02,0x04,0x00,0x00,0x00,
+    0xFF,0x00,0x81,0x00,0x02,0x00,0x01,0x0C,
+};
+static const unsigned char XLS_SHEET_TAIL[176] = {
+    0x2A,0x00,0x02,0x00,0x00,0x00,0x2B,0x00,0x02,0x00,0x00,0x00,0x82,0x00,0x02,0x00,
+    0x01,0x00,0x1B,0x00,0x02,0x00,0x00,0x00,0x1A,0x00,0x02,0x00,0x00,0x00,0x14,0x00,
+    0x05,0x00,0x02,0x00,0x00,0x26,0x50,0x15,0x00,0x05,0x00,0x02,0x00,0x00,0x26,0x46,
+    0x83,0x00,0x02,0x00,0x01,0x00,0x84,0x00,0x02,0x00,0x00,0x00,0x26,0x00,0x08,0x00,
+    0x33,0x33,0x33,0x33,0x33,0x33,0xD3,0x3F,0x27,0x00,0x08,0x00,0x33,0x33,0x33,0x33,
+    0x33,0x33,0xD3,0x3F,0x28,0x00,0x08,0x00,0x85,0xEB,0x51,0xB8,0x1E,0x85,0xE3,0x3F,
+    0x29,0x00,0x08,0x00,0xAE,0x47,0xE1,0x7A,0x14,0xAE,0xD7,0x3F,0xA1,0x00,0x22,0x00,
+    0x09,0x00,0x64,0x00,0x01,0x00,0x01,0x00,0x01,0x00,0x83,0x00,0x2C,0x01,0x2C,0x01,
+    0x9A,0x99,0x99,0x99,0x99,0x99,0xB9,0x3F,0x9A,0x99,0x99,0x99,0x99,0x99,0xB9,0x3F,
+    0x01,0x00,0x12,0x00,0x02,0x00,0x00,0x00,0xDD,0x00,0x02,0x00,0x00,0x00,0x19,0x00,
+    0x02,0x00,0x00,0x00,0x63,0x00,0x02,0x00,0x00,0x00,0x13,0x00,0x02,0x00,0x00,0x00,
+};
+
+static void xRec(XBytes& b, unsigned id, const XBytes& data) {
+    xp16(b, id); xp16(b, (unsigned)data.size()); xpRaw(b, data.data(), data.size());
+}
+// Строка BIFF8: длина в символах, флаг (0 - 8 бит, 1 - UTF-16), символы.
+static void xBiffString(XBytes& b, const S& s, bool shortLen) {
+    bool wide = false;
+    for (wchar_t ch : s) if (ch > 0xFF) { wide = true; break; }
+    if (shortLen) b.push_back((unsigned char)s.size()); else xp16(b, (unsigned)s.size());
+    b.push_back(wide ? 1 : 0);
+    for (wchar_t ch : s) { if (wide) xp16(b, (unsigned)ch); else b.push_back((unsigned char)ch); }
+}
+
+static bool xBuildXlsStream(const vector<vector<S>>& rows, XBytes& stream, S& err) {
+    size_t ncols = 0;
+    for (const auto& r : rows) ncols = max<size_t>(ncols, r.size());
+    if (rows.empty() || ncols == 0) { err = L"Нет данных для экспорта."; return false; }
+    if (rows.size() > 65536) { err = L"В формате .xls не больше 65 536 строк. Сохраните в .xlsx."; return false; }
+    if (ncols > 256) { err = L"В формате .xls не больше 256 столбцов. Сохраните в .xlsx."; return false; }
+
+    // общая таблица строк (SST)
+    map<S, unsigned> sstIdx;
+    vector<S> sstList;
+    unsigned sstTotal = 0;
+    auto sstId = [&](const S& raw) {
+        S v = xCellText(raw, 4000);
+        sstTotal++;
+        auto it = sstIdx.find(v);
+        if (it != sstIdx.end()) return it->second;
+        unsigned id = (unsigned)sstList.size();
+        sstIdx[v] = id; sstList.push_back(v);
+        return id;
+    };
+
+    // листовая часть: строки и ячейки
+    XBytes body;
+    for (size_t r = 0; r < rows.size(); r++) {
+        XBytes rw;
+        xp16(rw, (unsigned)r); xp16(rw, 0); xp16(rw, (unsigned)ncols); xp16(rw, 0x00FF);
+        xp16(rw, 0); xp16(rw, 0); xp32(rw, 0x000F0100u);
+        xRec(body, 0x0208, rw);
+        for (size_t c = 0; c < ncols && c < rows[r].size(); c++) {
+            const S& raw = rows[r][c];
+            S v = xCellText(raw, 4000);
+            if (v.empty()) continue;
+            XBytes cell;
+            xp16(cell, (unsigned)r); xp16(cell, (unsigned)c);
+            if (r > 0 && c == 0 && xAllDigits(v)) {
+                xp16(cell, 18);
+                double d = (double)wcstol(v.c_str(), nullptr, 10);
+                xpRaw(cell, &d, 8);
+                xRec(body, 0x0203, cell);
+            } else {
+                xp16(cell, r == 0 ? 17 : 18);
+                xp32(cell, sstId(raw));
+                xRec(body, 0x00FD, cell);
+            }
+        }
+    }
+
+    // SST с продолжениями (CONTINUE) на границах строк
+    XBytes sst;
+    {
+        XBytes cur;
+        xp32(cur, sstTotal); xp32(cur, (unsigned)sstList.size());
+        unsigned recId = 0x00FC;
+        for (const S& s : sstList) {
+            XBytes e; xBiffString(e, s, false);
+            if (cur.size() + e.size() > 8224) { xRec(sst, recId, cur); cur.clear(); recId = 0x003C; }
+            xpRaw(cur, e.data(), e.size());
+        }
+        xRec(sst, recId, cur);
+    }
+
+    // лист
+    XBytes sheet;
+    xpRaw(sheet, XLS_SHEET_HEAD, sizeof XLS_SHEET_HEAD);
+    vector<int> widths = xColWidths(rows, ncols);
+    for (size_t c = 0; c < ncols; c++) {
+        XBytes ci;
+        xp16(ci, (unsigned)c); xp16(ci, (unsigned)c); xp16(ci, (unsigned)widths[c] * 256); xp16(ci, 15); xp16(ci, 0); xp16(ci, 0);
+        xRec(sheet, 0x007D, ci);
     }
     {
-        ofstream f(tmpCsv, ios::binary);
-        f << "\xEF\xBB\xBF" << toUtf8(t);
+        XBytes dim;
+        xp32(dim, 0); xp32(dim, (unsigned)rows.size()); xp16(dim, 0); xp16(dim, (unsigned)ncols); xp16(dim, 0);
+        xRec(sheet, 0x0200, dim);
+    }
+    xpRaw(sheet, XLS_SHEET_TAIL, sizeof XLS_SHEET_TAIL);
+    xpRaw(sheet, body.data(), body.size());
+    {   // окно: закреплена первая строка
+        XBytes w2;
+        xp16(w2, 0x02BE); xp16(w2, 0); xp16(w2, 0); xp32(w2, 0x40); xp16(w2, 0); xp16(w2, 0); xp32(w2, 0);
+        xRec(sheet, 0x023E, w2);
+        XBytes pn;
+        xp16(pn, 0); xp16(pn, 1); xp16(pn, 1); xp16(pn, 0); xp16(pn, 2);
+        xRec(sheet, 0x0041, pn);
+        xRec(sheet, 0x000A, XBytes());
     }
 
-    S ext = lower(destPath.extension().wstring());
-    int fmt = (ext == L".xls") ? 56 : 51;
-
-    S ps = L"$ProgressPreference='SilentlyContinue'; "
-           L"$csv='" + escapePsSingleQuote(fs::absolute(tmpCsv).wstring()) + L"'; "
-           L"$dst='" + escapePsSingleQuote(fs::absolute(destPath).wstring()) + L"'; "
-           L"$fmt=" + to_wstring(fmt) + L"; "
-           L"$xl=$null; $wb=$null; "
-           L"try { "
-           L"  $xl=New-Object -ComObject Excel.Application; $xl.Visible=$false; $xl.DisplayAlerts=$false; "
-           L"  $wb=$xl.Workbooks.OpenText($csv, 65001, 1, 1, $false, $false, $false, $false, $true, $false, $false); "
-           L"  if ($wb.Sheets.Count -gt 1) { $wb=$xl.Workbooks.Add(); $srcWb=$xl.Workbooks.Open($csv, 65001, 1, 1, $false, $false, $false, $false, $true, $false, $false); $srcWb.Sheets.Item(1).Copy($wb.Sheets.Item(1)); $srcWb.Close($false); } "
-           L"  $wb.SaveAs($dst, $fmt); "
-           L"  $wb.Close($false); $xl.Quit(); "
-           L"  exit 0 "
-           L"} catch { "
-           L"  if ($wb) { try { $wb.Close($false) } catch {} } "
-           L"  if ($xl) { try { $xl.Quit() } catch {} } "
-           L"  Write-Output $_.Exception.Message; exit 1 "
-           L"}";
-    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
-    S out;
-    bool ok = runHiddenCapture(cmd, 60000, CP_UTF8, out);
-    error_code ec;
-    fs::remove(tmpCsv, ec);
-    if (!ok || !fs::exists(destPath, ec)) {
-        errMsg = L"Не удалось сохранить файл Excel (убедитесь, что установлен Microsoft Excel): " + clean(out);
-        return false;
+    // имя листа и его смещение
+    XBytes bs;
+    {
+        XBytes nm; xBiffString(nm, L"Компьютеры", true);
+        xp32(bs, 0); bs.push_back(0); bs.push_back(0); xpRaw(bs, nm.data(), nm.size());
     }
+    size_t bsRecSize = 4 + bs.size();
+    unsigned sheetOff = (unsigned)(sizeof XLS_GLOBALS + bsRecSize + sst.size() + 4);
+    bs[0] = (unsigned char)(sheetOff & 0xFF); bs[1] = (unsigned char)((sheetOff >> 8) & 0xFF);
+    bs[2] = (unsigned char)((sheetOff >> 16) & 0xFF); bs[3] = (unsigned char)((sheetOff >> 24) & 0xFF);
+
+    stream.clear();
+    xpRaw(stream, XLS_GLOBALS, sizeof XLS_GLOBALS);
+    xRec(stream, 0x0085, bs);
+    xpRaw(stream, sst.data(), sst.size());
+    xRec(stream, 0x000A, XBytes());
+    xpRaw(stream, sheet.data(), sheet.size());
+    size_t padded = max<size_t>(4096, (stream.size() + 511) / 512 * 512);
+    stream.resize(padded, 0);
     return true;
+}
+
+// Контейнер OLE (формат составного файла): заголовок, FAT, DIFAT, каталог, поток «Workbook».
+static void xDirEntry(XBytes& b, const wchar_t* name, unsigned type, unsigned child, unsigned startSec, unsigned size) {
+    size_t at = b.size();
+    size_t n = name ? wcslen(name) : 0;
+    for (size_t i = 0; i < n; i++) xp16(b, (unsigned)name[i]);
+    b.resize(at + 64, 0);
+    xp16(b, name ? (unsigned)((n + 1) * 2) : 0);
+    b.push_back((unsigned char)type);
+    b.push_back(name ? 1 : 0);
+    xp32(b, 0xFFFFFFFFu); xp32(b, 0xFFFFFFFFu); xp32(b, child);
+    b.resize(b.size() + 16 + 4 + 8 + 8, 0);
+    xp32(b, startSec); xp32(b, size); xp32(b, 0);
+}
+static XBytes xCfbWrap(const XBytes& stream) {
+    const unsigned SEC = 512, ENDC = 0xFFFFFFFEu, FREE = 0xFFFFFFFFu, FATS = 0xFFFFFFFDu, DIFS = 0xFFFFFFFCu;
+    unsigned W = (unsigned)((stream.size() + SEC - 1) / SEC);
+    unsigned F = 1, D = 0;
+    for (;;) {
+        unsigned total = F + D + 1 + W;
+        unsigned nf = (total + 127) / 128;
+        unsigned nd = nf > 109 ? (nf - 109 + 126) / 127 : 0;
+        if (nf == F && nd == D) break;
+        F = nf; D = nd;
+    }
+    unsigned dirSec = F + D, firstData = F + D + 1;
+
+    vector<unsigned> fat((size_t)F * 128, FREE);
+    for (unsigned i = 0; i < F; i++) fat[i] = FATS;
+    for (unsigned i = 0; i < D; i++) fat[F + i] = DIFS;
+    fat[dirSec] = ENDC;
+    for (unsigned i = 0; i < W; i++) fat[firstData + i] = (i + 1 < W) ? firstData + i + 1 : ENDC;
+
+    XBytes h;
+    static const unsigned char sig[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    xpRaw(h, sig, 8);
+    h.resize(24, 0);
+    xp16(h, 0x003E); xp16(h, 3); xp16(h, 0xFFFE); xp16(h, 9); xp16(h, 6);
+    h.resize(44, 0);
+    xp32(h, F); xp32(h, dirSec); xp32(h, 0); xp32(h, 4096);
+    xp32(h, ENDC); xp32(h, 0);
+    xp32(h, D ? F : ENDC); xp32(h, D);
+    for (unsigned i = 0; i < 109; i++) xp32(h, i < F ? i : FREE);
+
+    XBytes out = h;
+    for (unsigned v : fat) xp32(out, v);
+    for (unsigned d = 0; d < D; d++) {
+        for (unsigned k = 0; k < 127; k++) {
+            unsigned idx = 109 + d * 127 + k;
+            xp32(out, idx < F ? idx : FREE);
+        }
+        xp32(out, d + 1 < D ? F + d + 1 : ENDC);
+    }
+    XBytes dir;
+    xDirEntry(dir, L"Root Entry", 5, 1, ENDC, 0);
+    xDirEntry(dir, L"Workbook", 2, 0xFFFFFFFFu, firstData, (unsigned)stream.size());
+    xDirEntry(dir, nullptr, 0, 0xFFFFFFFFu, 0, 0);
+    xDirEntry(dir, nullptr, 0, 0xFFFFFFFFu, 0, 0);
+    xpRaw(out, dir.data(), dir.size());
+    xpRaw(out, stream.data(), stream.size());
+    out.resize(512 + (size_t)(F + D + 1 + W) * 512, 0);
+    return out;
+}
+
+static bool writeXls(const fs::path& dest, const vector<vector<S>>& rows, S& err) {
+    XBytes stream;
+    if (!xBuildXlsStream(rows, stream, err)) return false;
+    XBytes file = xCfbWrap(stream);
+    ofstream f(dest, ios::binary | ios::trunc);
+    if (!f) { err = L"Не удалось создать файл (проверьте путь и права, возможно файл открыт в другой программе)."; return false; }
+    f.write((const char*)file.data(), (streamsize)file.size());
+    f.close();
+    if (!f) { err = L"Не удалось записать файл на диск."; return false; }
+    return true;
+}
+
+// Сохранение таблицы в .xlsx или .xls (по расширению). Первая строка - заголовки.
+static bool exportTableToExcel(const fs::path& dest, const vector<vector<S>>& rows, S& err) {
+    S ext = lower(dest.extension().wstring());
+    return ext == L".xls" ? writeXls(dest, rows, err) : writeXlsx(dest, rows, err);
 }
 
 ListImport importListFile(const fs::path& path) {
@@ -3168,41 +3629,94 @@ void doDel() {
     refreshList();
     setStatus(L"Удалено записей: " + to_wstring(names.size()));
 }
+// Таблица для экспорта: первая строка - заголовки, дальше ПК в порядке idx (индексы в db).
+static vector<vector<S>> buildExportRows(const vector<int>& idx) {
+    vector<vector<S>> rows;
+    vector<S> head;
+    head.push_back(L"№");
+    for (int c = 0; c < NF; c++) head.push_back(LBL[c]);
+    rows.push_back(head);
+    for (size_t r = 0; r < idx.size(); r++) {
+        const Pc& p = db[idx[r]];
+        vector<S> row;
+        row.push_back(to_wstring(r + 1));
+        for (int c = 0; c < NF; c++) row.push_back(p[c]);
+        rows.push_back(row);
+    }
+    return rows;
+}
+// Применены ли сейчас поиск или фильтры по столбцам.
+static bool listIsFiltered() {
+    if (!trim(getText(hSearch)).empty()) return true;
+    for (int i = 0; i < 3; i++)
+        if (gFilters[i].colField >= 0 && !gFilters[i].checkedValues.empty()) return true;
+    return false;
+}
+static bool writeCsvFile(const fs::path& dest, const vector<vector<S>>& rows, S& err) {
+    S t;
+    for (const auto& row : rows) {
+        for (size_t c = 0; c < row.size(); c++) {
+            if (c) t += L';';
+            t += L'"';
+            for (wchar_t ch : row[c]) { if (ch == L'"') t += L'"'; t += ch; }
+            t += L'"';
+        }
+        t += L"\r\n";
+    }
+    ofstream f(dest, ios::binary | ios::trunc);
+    if (!f) { err = L"Не удалось создать файл (проверьте путь и права, возможно файл открыт в другой программе)."; return false; }
+    f << "\xEF\xBB\xBF" << toUtf8(t);
+    f.close();
+    if (!f) { err = L"Не удалось записать файл на диск."; return false; }
+    return true;
+}
+
 void doExport() {
-    wchar_t fn[MAX_PATH] = L"pcbase.xlsx";
+    // что выгружать: если применены поиск/фильтры - спросим, всю базу или только показанное
+    vector<int> idx;
+    bool onlyShown = false;
+    if (listIsFiltered()) {
+        S msg = L"Сейчас применены поиск или фильтры: показано ПК " + to_wstring(view.size()) +
+                L" из " + to_wstring(db.size()) + L".\n\n"
+                L"Да — выгрузить только показанные (" + to_wstring(view.size()) + L")\n"
+                L"Нет — выгрузить всю базу (" + to_wstring(db.size()) + L")\n"
+                L"Отмена — не выгружать";
+        int ans = MessageBoxW(hMain, msg.c_str(), L"Экспорт", MB_YESNOCANCEL | MB_ICONQUESTION);
+        if (ans == IDCANCEL) return;
+        onlyShown = (ans == IDYES);
+    }
+    if (onlyShown) {
+        for (int i : view) if (i >= 0 && i < (int)db.size()) idx.push_back(i);
+    } else {
+        for (size_t i = 0; i < db.size(); i++) idx.push_back((int)i);
+    }
+    if (idx.empty()) { info(L"Нет строк для экспорта."); return; }
+
+    wchar_t fn[MAX_PATH] = L"pcbase";
     OPENFILENAMEW o{};
     o.lStructSize = sizeof o; o.hwndOwner = hMain;
     o.lpstrFilter = L"Excel (*.xlsx)\0*.xlsx\0Excel 97-2003 (*.xls)\0*.xls\0CSV (*.csv)\0*.csv\0";
     o.lpstrFile = fn; o.nMaxFile = MAX_PATH;
-    o.lpstrDefExt = L"xlsx";
+    o.nFilterIndex = 1;
     o.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
     if (!GetSaveFileNameW(&o)) return;
 
+    // расширение не набрано - берём по выбранному типу файла
     fs::path dest(fn);
+    if (dest.extension().empty()) {
+        static const wchar_t* byFilter[] = { L".xlsx", L".xlsx", L".xls", L".csv" };
+        dest += byFilter[(o.nFilterIndex >= 1 && o.nFilterIndex <= 3) ? o.nFilterIndex : 1];
+    }
     S ext = lower(dest.extension().wstring());
-    if (ext == L".xlsx" || ext == L".xls") {
-        S err;
-        if (!exportToExcelFile(dest, err)) { info(err); return; }
-        setStatus(L"Экспорт в Excel сохранён: " + S(fn));
-        return;
-    }
 
-    S t;
-    t += L"\"№\"";
-    for (int c = 0; c < NF; c++) t += L";\"" + S(LBL[c]) + L"\"";
-    t += L"\r\n";
-    for (size_t r = 0; r < db.size(); r++) {
-        t += L"\"" + to_wstring(r + 1) + L"\"";
-        for (int c = 0; c < NF; c++) {
-            S q;
-            for (wchar_t ch : db[r][c]) { if (ch == L'"') q += L'"'; q += ch; }
-            t += L";\"" + q + L"\"";
-        }
-        t += L"\r\n";
-    }
-    ofstream f{dest, ios::binary};
-    f << "\xEF\xBB\xBF" << toUtf8(t);
-    setStatus(L"Экспорт сохранён: " + S(fn));
+    vector<vector<S>> rows = buildExportRows(idx);
+    S err;
+    bool excel = (ext == L".xlsx" || ext == L".xls");
+    bool ok = excel ? exportTableToExcel(dest, rows, err) : writeCsvFile(dest, rows, err);
+    if (!ok) { info(L"Не удалось сохранить файл: " + err); return; }
+
+    setStatus(S(excel ? L"Экспорт в Excel сохранён: " : L"Экспорт сохранён: ") + dest.wstring() +
+              L" (ПК: " + to_wstring(idx.size()) + (onlyShown ? L", только отфильтрованные)" : L")"));
 }
 
 LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
