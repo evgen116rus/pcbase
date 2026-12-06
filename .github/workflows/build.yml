@@ -33,17 +33,27 @@ jobs:
             -lcomctl32 -lcomdlg32 -lshell32 -lole32 -liphlpapi -lws2_32
 
       # Разбор репорта AIDA64: pcbase.exe --dump пишет все поля, каждая строка из .expected должна в них быть.
+      
+      
       - name: Test report parser
         shell: bash
         run: |
           ./pcbase.exe --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
           tr -d '\r' < dump.txt > got.txt
+          tr -d '\r' < tests/report_TESTPC.expected > expected.txt
+
           cat got.txt
+
           fail=0
           while IFS= read -r line; do
-            grep -qxF -- "$line" got.txt || { echo "НЕТ СТРОКИ: $line"; fail=1; }
-          done < tests/report_TESTPC.expected
+            grep -qxF -- "$line" got.txt || {
+              echo "НЕТ СТРОКИ: $line"
+              fail=1
+            }
+          done < expected.txt
+
           exit $fail
+
 
       - uses: actions/upload-artifact@v4
         with:
