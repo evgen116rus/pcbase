@@ -102,13 +102,13 @@ struct CpuSocketEntry {
     const wchar_t* socket;
     int year;
 };
-map<S, S> gSocketMap;
-vector<pair<S, S>> gSocketList;
+vector<pair<S, S>> gSocketList;   // ключ процессора -> сокет, длинные ключи первыми
 
 enum { ID_TIMER_PERIODIC_PING = 901 };
 const UINT WM_PING_PROGRESS = WM_APP + 1, WM_PING_DONE = WM_APP + 2,
            WM_REPORT_PROGRESS = WM_APP + 3, WM_REPORT_DONE = WM_APP + 4, WM_STATUS = WM_APP + 6,
-           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9, WM_DRVDB_DONE = WM_APP + 10;
+           WM_UPTIME_PROGRESS = WM_APP + 7, WM_UPTIME_DONE = WM_APP + 8, WM_SOCKETS_DONE = WM_APP + 9, WM_DRVDB_DONE = WM_APP + 10,
+           WM_AD_DONE = WM_APP + 11;
 
 // ---------- утилиты ----------
 S lower(S s) { if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
@@ -129,11 +129,12 @@ S cleanNote(S s) {
     }
     return trim(r);
 }
+// PowerShell считает одинарной кавычкой и типографские ‘ ’ ‚ ‛: удваиваем все, иначе строку можно «закрыть» и выполнить код.
 S escapePsSingleQuote(const S& s) {
     S r;
     for (wchar_t c : s) {
-        if (c == L'\'') r += L"''";
-        else r += c;
+        if (wcschr(L"'‘’‚‛", c) && c) r += c;
+        r += c;
     }
     return r;
 }
@@ -192,9 +193,9 @@ S nowFullStr() {
     wcsftime(b, 32, L"%Y-%m-%d %H:%M:%S", tmv);
     return b;
 }
-void appendSocketLog(const S& line) {
+void appendLog(const wchar_t* file, const S& line) {
     error_code ec;
-    fs::path p = fs::absolute(SOCKLOGFILE, ec);
+    fs::path p = fs::absolute(file, ec);
     ofstream f(p, ios::binary | ios::app);
     if (!f) return;
     f << toUtf8(L"[" + nowFullStr() + L"] " + line + L"\r\n");
@@ -498,7 +499,6 @@ bool sockDbExec(const char* sql) {
 }
 
 void reloadSocketCache() {
-    gSocketMap.clear();
     gSocketList.clear();
     if (!gsdb) return;
     sqlite3_stmt* st = nullptr;
@@ -506,11 +506,7 @@ void reloadSocketCache() {
         while (sqlite3_step(st) == SQLITE_ROW) {
             const wchar_t* k = (const wchar_t*)sqlite3_column_text16(st, 0);
             const wchar_t* v = (const wchar_t*)sqlite3_column_text16(st, 1);
-            if (k && v && *k && *v) {
-                S ks(k), vs(v);
-                gSocketMap[ks] = vs;
-                gSocketList.emplace_back(ks, vs);
-            }
+            if (k && v && *k && *v) gSocketList.emplace_back(k, v);
         }
         sqlite3_finalize(st);
     }
@@ -600,8 +596,7 @@ bool openSocketDb() {
 S lookupSocketInDb(const S& cpuRaw) {
     S key = normCpuKey(cpuRaw);
     if (key.empty()) return L"";
-    auto it = gSocketMap.find(key);
-    if (it != gSocketMap.end()) return it->second;
+    // список отсортирован по длине ключа, поэтому точное совпадение находится раньше частичного
     for (const auto& kv : gSocketList) {
         if (!kv.first.empty() && key.find(kv.first) != S::npos) return kv.second;
     }
@@ -615,18 +610,29 @@ bool validHost(const S& h) {
     return true;
 }
 
-bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText) {
-    outText.clear();
+struct RunRes { int code = -1; bool timeout = false, started = false; };
+RunRes runScript(const S& cmdline, const S& dir, DWORD timeoutMs, bool console, const function<void(const string&)>& onOut) {
+    RunRes r;
     HANDLE rd = 0, wr = 0, nul = 0;
-    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, 0);
     STARTUPINFOW si{};
     si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
+    DWORD flags = CREATE_SUSPENDED;
+    BOOL inherit = FALSE;
+    if (!console) {
+        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+        CreatePipe(&rd, &wr, &sa, 0);
+        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+        nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, 0);
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
+        flags |= CREATE_NO_WINDOW;
+        inherit = TRUE;
+    } else {
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL;
+        flags |= CREATE_NEW_CONSOLE;
+    }
     PROCESS_INFORMATION pi{};
     vector<wchar_t> c(cmdline.begin(), cmdline.end());
     c.push_back(0);
@@ -634,36 +640,46 @@ bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText)
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl{};
     jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof jl);
-    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    string raw;
-    DWORD exitCode = 1;
+    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, inherit, flags, nullptr,
+                             dir.empty() ? nullptr : dir.c_str(), &si, &pi);
+    if (wr) CloseHandle(wr);
     if (ok) {
+        r.started = true;
         AssignProcessToJobObject(job, pi.hProcess);
         ResumeThread(pi.hThread);
         auto drain = [&]() {
+            if (!rd) return;
             DWORD av = 0;
             char buf[2048];
             while (PeekNamedPipe(rd, 0, 0, 0, &av, 0) && av > 0) {
                 DWORD n = 0;
                 if (!ReadFile(rd, buf, min<DWORD>(av, sizeof buf), &n, 0) || !n) break;
-                raw.append(buf, n);
+                if (onOut) onOut(string(buf, n));
             }
         };
         DWORD t0 = GetTickCount();
         for (;;) {
             drain();
-            if (WaitForSingleObject(pi.hProcess, 80) == WAIT_OBJECT_0) break;
-            if (GetTickCount() - t0 > timeoutMs) { TerminateJobObject(job, 1); break; }
+            if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) break;
+            if (GetTickCount() - t0 > timeoutMs) { r.timeout = true; TerminateJobObject(job, 1); break; }
         }
         drain();
-        GetExitCodeProcess(pi.hProcess, &exitCode);
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        r.code = (int)code;
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
     }
     CloseHandle(job);
-    CloseHandle(rd);
+    if (rd) CloseHandle(rd);
     if (nul) CloseHandle(nul);
+    return r;
+}
+// Запуск без окна с захватом вывода; true, если процесс завершился сам с кодом 0.
+bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText) {
+    string raw;
+    RunRes r = runScript(cmdline, L"", timeoutMs, false, [&](const string& b) { raw += b; });
+    outText.clear();
     if (!raw.empty()) {
         int n = MultiByteToWideChar(outCp, 0, raw.data(), (int)raw.size(), 0, 0);
         if (n > 0) {
@@ -671,8 +687,17 @@ bool runHiddenCapture(const S& cmdline, DWORD timeoutMs, UINT outCp, S& outText)
             MultiByteToWideChar(outCp, 0, raw.data(), (int)raw.size(), &outText[0], n);
         }
     }
-    return ok && exitCode == 0;
+    return r.started && !r.timeout && r.code == 0;
 }
+
+// Скрипт PowerShell без окна; вывод всегда в UTF-8.
+bool runPs(const S& script, DWORD timeoutMs, S& out) {
+    S ps = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + script;
+    return runHiddenCapture(L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+                            encodePowerShellBase64(ps), timeoutMs, CP_UTF8, out);
+}
+// Включение TLS 1.2/1.3 для Invoke-WebRequest в Windows PowerShell 5.1.
+static const S PS_TLS = L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } ";
 
 // ---------- обновление sockets.sqlite3 через интернет + текстовый лог ----------
 struct SocketWebUpdateResult {
@@ -822,10 +847,10 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
     error_code ec;
     res.logPath = fs::absolute(SOCKLOGFILE, ec).wstring();
 
-    appendSocketLog(L"=== Начало обновления базы сокетов sockets.sqlite3 ===");
-    appendSocketLog(L"Рабочая папка: " + fs::current_path(ec).wstring());
-    appendSocketLog(L"Файл БД сокетов: " + fs::absolute(SOCKDBFILE, ec).wstring());
-    appendSocketLog(L"Файл seed: " + fs::absolute(SOCKSEED, ec).wstring() +
+    appendLog(SOCKLOGFILE, L"=== Начало обновления базы сокетов sockets.sqlite3 ===");
+    appendLog(SOCKLOGFILE, L"Рабочая папка: " + fs::current_path(ec).wstring());
+    appendLog(SOCKLOGFILE, L"Файл БД сокетов: " + fs::absolute(SOCKDBFILE, ec).wstring());
+    appendLog(SOCKLOGFILE, L"Файл seed: " + fs::absolute(SOCKSEED, ec).wstring() +
                     (fs::exists(SOCKSEED, ec) ? L" (найден)" : L" (не найден)"));
 
     bool hasUrlsFile = false;
@@ -834,22 +859,20 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
     res.totalUrls = (int)urls.size();
 
     if (hasUrlsFile && customUrlsCount > 0)
-        appendSocketLog(L"Источник URL: " + fs::absolute(SOCKURLS, ec).wstring() + L" (" + to_wstring(customUrlsCount) + L" URL)");
+        appendLog(SOCKLOGFILE, L"Источник URL: " + fs::absolute(SOCKURLS, ec).wstring() + L" (" + to_wstring(customUrlsCount) + L" URL)");
     else if (hasUrlsFile)
-        appendSocketLog(L"Файл sockets_urls.txt пуст или без http/https URL — использованы резервные URL по умолчанию (" + to_wstring(urls.size()) + L")");
+        appendLog(SOCKLOGFILE, L"Файл sockets_urls.txt пуст или без http/https URL — использованы резервные URL по умолчанию (" + to_wstring(urls.size()) + L")");
     else
-        appendSocketLog(L"Файл sockets_urls.txt не найден — использованы URL по умолчанию (" + to_wstring(urls.size()) + L")");
+        appendLog(SOCKLOGFILE, L"Файл sockets_urls.txt не найден — использованы URL по умолчанию (" + to_wstring(urls.size()) + L")");
 
     vector<tuple<S, S, S, int>> collected;
-    S lastErr;
 
     for (size_t i = 0; i < urls.size(); i++) {
         PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Обновление сокетов: загрузка " + to_wstring(i + 1) + L" / " + to_wstring(urls.size()) + L"..."));
         PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)urls.size());
-        appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] Запрос URL: " + urls[i]);
+        appendLog(SOCKLOGFILE, L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] Запрос URL: " + urls[i]);
 
-        S ps = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-               L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } "
+        S ps = PS_TLS +
                L"$u='" + escapePsSingleQuote(urls[i]) + L"'; "
                L"try { "
                L"  $hdr=@{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'; 'Accept'='text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7' }; "
@@ -878,9 +901,8 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
                L"  if ($_.Exception.InnerException) { $detail += ' | Inner: ' + $_.Exception.InnerException.Message } "
                L"  Write-Output ('ERR:' + $detail); exit 1 "
                L"}";
-        S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
         S out;
-        bool ok = runHiddenCapture(cmd, 35000, CP_UTF8, out);
+        bool ok = runPs(ps, 35000, out);
 
         S metaInfo = L"нет метаданных";
         S errDetail;
@@ -897,18 +919,17 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
 
         size_t parsedFromUrl = parseSocketRecordsFromText(out, collected);
         if (!errDetail.empty()) {
-            lastErr = errDetail;
-            appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] ОШИБКА: " + errDetail +
+            appendLog(SOCKLOGFILE, L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] ОШИБКА: " + errDetail +
                             L" (распознано записей: " + to_wstring(parsedFromUrl) + L")");
         } else {
             res.fetchedUrls++;
-            appendSocketLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] ОК (" + metaInfo +
+            appendLog(SOCKLOGFILE, L"[" + to_wstring(i + 1) + L"/" + to_wstring(urls.size()) + L"] ОК (" + metaInfo +
                             L"), распознано пар процессор/сокет: " + to_wstring(parsedFromUrl));
         }
     }
 
     PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)urls.size(), (LPARAM)urls.size());
-    appendSocketLog(L"Всего распознано записей со всех источников: " + to_wstring(collected.size()));
+    appendLog(SOCKLOGFILE, L"Всего распознано записей со всех источников: " + to_wstring(collected.size()));
 
     if (!collected.empty() && gsdb) {
         sockDbExec("BEGIN IMMEDIATE");
@@ -944,14 +965,11 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
         sockDbExec(ok ? "COMMIT" : "ROLLBACK");
         if (ok) {
             res.upserted = (int)collected.size();
-            appendSocketLog(L"Запись в sockets.sqlite3 выполнена успешно: " + to_wstring(res.upserted) + L" записей");
+            appendLog(SOCKLOGFILE, L"Запись в sockets.sqlite3 выполнена успешно: " + to_wstring(res.upserted) + L" записей");
         } else {
-            appendSocketLog(L"ОШИБКА записи в sockets.sqlite3: " + (dbErr.empty() ? L"неизвестная ошибка SQLite" : dbErr));
+            appendLog(SOCKLOGFILE, L"ОШИБКА записи в sockets.sqlite3: " + (dbErr.empty() ? L"неизвестная ошибка SQLite" : dbErr));
         }
     }
-
-    reloadSocketCache();
-    appendSocketLog(L"Актуальный размер кеша сокетов в памяти: " + to_wstring(gSocketList.size()));
 
     if (res.upserted > 0) {
         res.summary = L"База сокетов обновлена: обработано " + to_wstring(res.upserted) +
@@ -962,8 +980,8 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
     } else {
         res.summary = L"Ошибка обновления сокетов из сети. Подробности в лог-файле: " + S(SOCKLOGFILE);
     }
-    appendSocketLog(L"Итог: " + clean(res.summary));
-    appendSocketLog(L"=== Завершение обновления базы сокетов ===");
+    appendLog(SOCKLOGFILE, L"Итог: " + clean(res.summary));
+    appendLog(SOCKLOGFILE, L"=== Завершение обновления базы сокетов ===");
     return res;
 }
 
@@ -1018,8 +1036,8 @@ void loadDb() {
 }
 bool saveDb() {
     if (!gdb) return false;
-    if (!dbExec("BEGIN IMMEDIATE")) return false;
-    bool ok = dbExec("DELETE FROM pc");
+    bool began = dbExec("BEGIN IMMEDIATE");
+    bool ok = began && dbExec("DELETE FROM pc");
     string sql = "INSERT OR REPLACE INTO pc (";
     string ph;
     for (int i = 0; i < NF; i++) { sql += COLN[i]; sql += (i + 1 < NF) ? ", " : ") VALUES ("; ph += (i + 1 < NF) ? "?," : "?"; }
@@ -1032,7 +1050,14 @@ bool saveDb() {
         sqlite3_reset(st);
     }
     if (st) sqlite3_finalize(st);
-    dbExec(ok ? "COMMIT" : "ROLLBACK");
+    if (ok) ok = dbExec("COMMIT");
+    if (!ok) {
+        S why = (const wchar_t*)sqlite3_errmsg16(gdb);
+        if (began) dbExec("ROLLBACK");
+        MessageBoxW(GetActiveWindow(), (L"Не удалось сохранить базу pcbase.sqlite3: " + why +
+                    L"\n\nИзменения не записаны. Проверьте права на папку и не открыта ли база другой программой.").c_str(),
+                    L"pcbase", MB_ICONERROR);
+    }
     return ok;
 }
 
@@ -1769,13 +1794,6 @@ static DrvHit drvLookup(const string& modelRaw) {
 
 
 // ---------- обновление hddssd.sqlite3 через интернет (Windows) ----------
-void appendDrvLog(const S& line) {
-    error_code ec;
-    fs::path p = fs::absolute(DRVLOGFILE, ec);
-    ofstream f(p, ios::binary | ios::app);
-    if (!f) return;
-    f << toUtf8(L"[" + nowFullStr() + L"] " + line + L"\r\n");
-}
 static S drvAscii(const string& s) { return S(s.begin(), s.end()); }
 
 // Тип накопителя по модели из репорта: «HDD», «SSD» или пусто, если модели нет в базе.
@@ -1842,8 +1860,7 @@ static vector<DrvSourceDef> drvSources() {
 
 // Скачивает файл через PowerShell (так же, как обновление сокетов: используются системные настройки сети и прокси).
 static bool drvDownload(const S& url, const fs::path& dest, S& err) {
-    S ps = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-           L"try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13; } catch { try { [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; } catch {} } "
+    S ps = PS_TLS +
            L"$u='" + escapePsSingleQuote(url) + L"'; $f='" + escapePsSingleQuote(dest.wstring()) + L"'; "
            L"try { "
            L"  $hdr=@{ 'User-Agent'='Mozilla/5.0 (Windows NT 10.0; Win64; x64) pcbase-hddssd-updater' }; "
@@ -1854,9 +1871,8 @@ static bool drvDownload(const S& url, const fs::path& dest, S& err) {
            L"  if ($_.Exception.InnerException) { $d += ' | ' + $_.Exception.InnerException.Message } "
            L"  Write-Output ('ERR:' + $d); exit 1 "
            L"}";
-    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
     S out;
-    bool ok = runHiddenCapture(cmd, 660000, CP_UTF8, out);
+    bool ok = runPs(ps, 660000, out);
     S errDetail;
     bool gotOk = false;
     wistringstream lss(out);
@@ -1882,14 +1898,14 @@ struct DrvUpdateResult {
 static DrvUpdateResult updateDriveDbFromWeb(HWND hw) {
     DrvUpdateResult res;
     error_code ec;
-    appendDrvLog(L"=== Начало обновления базы HDD/SSD hddssd.sqlite3 ===");
-    appendDrvLog(L"Файл БД: " + fs::absolute(DRVDBFILE, ec).wstring());
+    appendLog(DRVLOGFILE, L"=== Начало обновления базы HDD/SSD hddssd.sqlite3 ===");
+    appendLog(DRVLOGFILE, L"Файл БД: " + fs::absolute(DRVDBFILE, ec).wstring());
 
     sqlite3* h = nullptr;
     if (sqlite3_open16(DRVDBFILE, &h) != SQLITE_OK || !h) {
         if (h) sqlite3_close(h);
         res.summary = L"Не удалось открыть hddssd.sqlite3 рядом с программой (проверьте права на запись в папку).";
-        appendDrvLog(L"ОШИБКА: " + res.summary);
+        appendLog(DRVLOGFILE, L"ОШИБКА: " + res.summary);
         return res;
     }
     sqlite3_busy_timeout(h, 5000);
@@ -1904,17 +1920,17 @@ static DrvUpdateResult updateDriveDbFromWeb(HWND hw) {
         const DrvSourceDef& sd = srcs[i];
         PostMessageW(hw, WM_STATUS, 0, (LPARAM) new S(L"База HDD/SSD: " + to_wstring(i + 1) + L" / " + to_wstring(srcs.size()) + L" — " + sd.name + L"..."));
         PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)i, (LPARAM)srcs.size());
-        appendDrvLog(L"[" + to_wstring(i + 1) + L"/" + to_wstring(srcs.size()) + L"] Источник: " + sd.name);
+        appendLog(DRVLOGFILE, L"[" + to_wstring(i + 1) + L"/" + to_wstring(srcs.size()) + L"] Источник: " + sd.name);
 
         bool got = false;
         S lastErr;
         for (const S& url : sd.urls) {
-            appendDrvLog(L"  Запрос: " + url);
+            appendLog(DRVLOGFILE, L"  Запрос: " + url);
             fs::path tmp = tmpDir / (L"pcbase_hddssd_" + to_wstring(GetCurrentProcessId()) + L"_" + to_wstring(i) + L".tmp");
             S err;
             if (!drvDownload(url, tmp, err)) {
                 lastErr = err;
-                appendDrvLog(L"  ОШИБКА загрузки: " + err);
+                appendLog(DRVLOGFILE, L"  ОШИБКА загрузки: " + err);
                 fs::remove(tmp, ec);
                 continue;
             }
@@ -1926,7 +1942,7 @@ static DrvUpdateResult updateDriveDbFromWeb(HWND hw) {
                 text = ss.str();
             }
             fs::remove(tmp, ec);
-            appendDrvLog(L"  Получено байт: " + to_wstring(text.size()));
+            appendLog(DRVLOGFILE, L"  Получено байт: " + to_wstring(text.size()));
 
             string dbErr;
             bool stored = false;
@@ -1935,25 +1951,25 @@ static DrvUpdateResult updateDriveDbFromWeb(HWND hw) {
                 size_t n = drvParseSmartDrivedb(text, pats);
                 if (n < 100) {
                     lastErr = L"в файле не найдено шаблонов drivedb.h (получено " + to_wstring(n) + L")";
-                    appendDrvLog(L"  ОШИБКА разбора: " + lastErr);
+                    appendLog(DRVLOGFILE, L"  ОШИБКА разбора: " + lastErr);
                     continue;
                 }
                 stored = drvDbReplacePatterns(h, toUtf8(sd.name), toUtf8(url), pats, stamp, dbErr);
-                if (stored) appendDrvLog(L"  Записано шаблонов: " + to_wstring(n));
+                if (stored) appendLog(DRVLOGFILE, L"  Записано шаблонов: " + to_wstring(n));
             } else {
                 vector<DrvRec> recs;
                 size_t n = drvParseLinuxhw(text, sd.type.c_str(), sd.iface.c_str(), toUtf8(sd.name).c_str(), sd.prio, recs);
                 if (n < 100) {
                     lastErr = L"в файле не найдено моделей (получено " + to_wstring(n) + L"), возможно изменился формат источника";
-                    appendDrvLog(L"  ОШИБКА разбора: " + lastErr);
+                    appendLog(DRVLOGFILE, L"  ОШИБКА разбора: " + lastErr);
                     continue;
                 }
                 stored = drvDbReplaceModels(h, toUtf8(sd.name), toUtf8(url), recs, stamp, dbErr);
-                if (stored) appendDrvLog(L"  Записано моделей: " + to_wstring(n));
+                if (stored) appendLog(DRVLOGFILE, L"  Записано моделей: " + to_wstring(n));
             }
             if (!stored) {
                 lastErr = L"ошибка записи в SQLite: " + drvAscii(dbErr);
-                appendDrvLog(L"  ОШИБКА: " + lastErr);
+                appendLog(DRVLOGFILE, L"  ОШИБКА: " + lastErr);
                 continue;
             }
             got = true;
@@ -1980,8 +1996,8 @@ static DrvUpdateResult updateDriveDbFromWeb(HWND hw) {
     PostMessageW(hw, WM_PING_PROGRESS, (WPARAM)srcs.size(), (LPARAM)srcs.size());
     res.summary = L"База HDD/SSD: источников обновлено " + to_wstring(res.okCount) + L" из " + to_wstring(res.total) +
                   L"; в базе моделей " + to_wstring(res.models) + L", шаблонов семейств " + to_wstring(res.patterns) + L".";
-    appendDrvLog(L"Итог: " + res.summary);
-    appendDrvLog(L"=== Завершение обновления базы HDD/SSD ===");
+    appendLog(DRVLOGFILE, L"Итог: " + res.summary);
+    appendLog(DRVLOGFILE, L"=== Завершение обновления базы HDD/SSD ===");
     return res;
 }
 
@@ -2010,6 +2026,18 @@ Pc parseReport(const fs::path& path) {
     S sect, sub;
     int ramSlots = 0;
     struct Dk { S model, size, iface, dtype; };
+    // «модель (объём, интерфейс)» из строки «Дисковый накопитель»
+    auto parseDiskLine = [](const S& val) {
+        S n, d; splitParen(val, n, d);
+        S size, iface, dt = classifyHddOrSsd(val);
+        for (auto& part : splitBy(d, L',')) {
+            if (dt.empty()) dt = classifyHddOrSsd(part);
+            if (size.empty() && (has(part, L"ГБ") || has(part, L"ТБ") || has(part, L"МБ") || has(part, L"GB") || has(part, L"TB"))) size = part;
+            else if (has(part, L"sata") || has(part, L"pci") || has(part, L"nvme") || has(part, L"usb") ||
+                     has(part, L"scsi") || has(part, L"sas") || has(part, L"ide")) iface = diskIface(part);
+        }
+        return Dk{n, size, iface, dt};
+    };
     vector<Dk> disks, storageDisks;   // storageDisks - из раздела «Хранение данных»
     vector<S> gpuM, gpuV, aspiNvme, ddrFound, detectedDiskTypes;
     vector<Mon> mons;
@@ -2075,6 +2103,7 @@ Pc parseReport(const fs::path& path) {
         }
 
         size_t a = line.find_first_not_of(L" \t|");
+        if (a == S::npos) continue;   // строка только из «|» и пробелов
         S l2 = trim(line.substr(a));
         size_t g = l2.find(L'\t'), g2 = l2.find(L"  ");
         if (g == S::npos || (g2 != S::npos && g2 < g)) g = g2;
@@ -2115,16 +2144,9 @@ Pc parseReport(const fs::path& path) {
                 gpuM.push_back(n); gpuV.push_back(d);
             }
             else if (K(L"Дисковый накопитель")) {
-                S n, d; splitParen(val, n, d);
-                S size, iface, dt = classifyHddOrSsd(val);
-                for (auto& part : splitBy(d, L',')) {
-                    if (dt.empty()) dt = classifyHddOrSsd(part);
-                    if (size.empty() && (has(part, L"ГБ") || has(part, L"ТБ") || has(part, L"МБ") || has(part, L"GB") || has(part, L"TB"))) size = part;
-                    else if (has(part, L"sata") || has(part, L"pci") || has(part, L"nvme") || has(part, L"usb") ||
-                             has(part, L"scsi") || has(part, L"sas") || has(part, L"ide")) iface = diskIface(part);
-                }
-                if (dt.empty()) dt = classifyHddOrSsd(n);
-                disks.push_back({n, size, iface, dt});
+                Dk dk = parseDiskLine(val);
+                if (dk.dtype.empty()) dk.dtype = classifyHddOrSsd(dk.model);
+                disks.push_back(dk);
             }
         } else if (sect == L"DMI") {
             if (sub.rfind(L"Устройства памяти /", 0) == 0) {
@@ -2143,15 +2165,8 @@ Pc parseReport(const fs::path& path) {
         } else if ((has(sect, L"хранение данных") || has(sect, L"физические диски") || has(sect, L"storage")) &&
                    K(L"Дисковый накопитель")) {
             // раздел «Хранение данных»: «Дисковый накопитель  модель (объём, интерфейс)»
-            S n, d; splitParen(val, n, d);
-            S size, iface, dt = classifyHddOrSsd(val);
-            for (auto& part : splitBy(d, L',')) {
-                if (dt.empty()) dt = classifyHddOrSsd(part);
-                if (size.empty() && (has(part, L"ГБ") || has(part, L"ТБ") || has(part, L"МБ") || has(part, L"GB") || has(part, L"TB"))) size = part;
-                else if (has(part, L"sata") || has(part, L"pci") || has(part, L"nvme") || has(part, L"usb") ||
-                         has(part, L"scsi") || has(part, L"sas") || has(part, L"ide")) iface = diskIface(part);
-            }
-            if (!trim(n).empty()) storageDisks.push_back({n, size, iface, dt});
+            Dk dk = parseDiskLine(val);
+            if (!trim(dk.model).empty()) storageDisks.push_back(dk);
         } else if (sect == L"ATA") {
             if (K(L"Тип устройства") && !ataModel.empty() && !ataGot) {
                 ataType[ataModel] = ataIface(val);
@@ -2287,8 +2302,6 @@ static S shortHostName(const S& n) {
 
 int matchExistingPcForReport(const fs::path& filePath, const Pc& parsed) {
     auto cands = pcNameCandidatesFromStem(filePath.stem().wstring());
-    S inReport = trim(parsed[F_NAME]);
-    if (!inReport.empty() && find(cands.begin(), cands.end(), inReport) == cands.end()) cands.push_back(inReport);
 
     for (auto& c : cands) { int idx = findByName(c); if (idx >= 0) return idx; }
 
@@ -2323,13 +2336,23 @@ S importReports() {
     if (!fs::is_directory(cfg.reports, ec)) return L"Папка репортов не найдена: " + cfg.reports;
     int upd = 0, skippedNoPc = 0, files = 0;
     vector<S> unmatched;
+    // Репорты одного ПК копятся с каждым запуском; разбираем только самый новый файл каждого ПК.
+    map<S, pair<S, fs::path>> newest;   // имя ПК из имени файла -> (дата файла, путь)
     for (auto& e : fs::directory_iterator(cfg.reports, ec)) {
         if (!e.is_regular_file()) continue;
         if (lower(e.path().extension().wstring()) != L".txt") continue;
         files++;
-        Pc p = parseReport(e.path());
-        int i = matchExistingPcForReport(e.path(), p);
-        if (i < 0) { skippedNoPc++; if (unmatched.size() < 3) unmatched.push_back(extractPcNameFromReportStem(e.path().stem().wstring())); continue; }
+        S key = lower(extractPcNameFromReportStem(e.path().stem().wstring()));
+        S date = fileDate(e.path());
+        auto it = newest.find(key);
+        if (it == newest.end() || date > it->second.first || (date == it->second.first && e.path() > it->second.second))
+            newest[key] = {date, e.path()};
+    }
+    for (auto& kv : newest) {
+        const fs::path& path = kv.second.second;
+        Pc p = parseReport(path);
+        int i = matchExistingPcForReport(path, p);
+        if (i < 0) { skippedNoPc++; if (unmatched.size() < 3) unmatched.push_back(extractPcNameFromReportStem(path.stem().wstring())); continue; }
         if (!db[i][F_DATE].empty() && p[F_DATE] < db[i][F_DATE]) continue;
         for (int f = 0; f < NF; f++) {
             if (f == F_NAME || f == F_IP || f == F_NOTE || f == F_PING || f == F_UPTIME) continue;
@@ -2407,15 +2430,17 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
     }
     S cleanComp = trim(p[F_NAME]);
     while (!cleanComp.empty() && cleanComp[0] == L'\\') cleanComp.erase(0, 1);
-    if (cleanComp.empty()) return;
+    if (!validHost(cleanComp)) {
+        statusNote = L" (недопустимое имя ПК для запроса в AD)";
+        return;
+    }
 
     S compQuery = L"\\\\" + cleanComp;
-    S psComp = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
+    S psComp = L"& '" +
                escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode Computer -Query '" +
                escapePsSingleQuote(compQuery) + L"' -AsKeyValue";
-    S cmdComp = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psComp);
     S outComp;
-    if (!runHiddenCapture(cmdComp, 25000, CP_UTF8, outComp)) {
+    if (!runPs(psComp, 25000, outComp)) {
         statusNote = L" (ошибка вызова скрипта AD при поиске ПК)";
         return;
     }
@@ -2432,12 +2457,11 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
         return;
     }
 
-    S psUser = L"$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[System.Text.Encoding]::UTF8; & '" +
+    S psUser = L"& '" +
                escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode User -Query '" +
                escapePsSingleQuote(userName) + L"' -AsKeyValue";
-    S cmdUser = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psUser);
     S outUser;
-    if (!runHiddenCapture(cmdUser, 25000, CP_UTF8, outUser)) {
+    if (!runPs(psUser, 25000, outUser)) {
         statusNote = L" (ошибка вызова скрипта AD при поиске пользователя «" + userName + L"»)";
         return;
     }
@@ -2539,8 +2563,7 @@ bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& e
     if (!GetTempPathW(MAX_PATH, tmpDir)) { errMsg = L"Не удалось получить временную папку."; return false; }
     outCsvPath = fs::path(tmpDir) / (L"pcbase_imp_" + to_wstring(GetTickCount()) + L".csv");
 
-    S ps = L"$ProgressPreference='SilentlyContinue'; "
-           L"$src='" + escapePsSingleQuote(fs::absolute(excelPath).wstring()) + L"'; "
+    S ps = L"$src='" + escapePsSingleQuote(fs::absolute(excelPath).wstring()) + L"'; "
            L"$dst='" + escapePsSingleQuote(outCsvPath.wstring()) + L"'; "
            L"$xl=$null; $wb=$null; "
            L"try { "
@@ -2554,9 +2577,8 @@ bool convertExcelToTempCsv(const fs::path& excelPath, fs::path& outCsvPath, S& e
            L"  if ($xl) { try { $xl.Quit() } catch {} } "
            L"  Write-Output $_.Exception.Message; exit 1 "
            L"}";
-    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(ps);
     S out;
-    bool ok = runHiddenCapture(cmd, 60000, CP_UTF8, out);
+    bool ok = runPs(ps, 60000, out);
     error_code ec;
     if (!ok || !fs::exists(outCsvPath, ec)) {
         errMsg = L"Не удалось прочитать файл Excel (убедитесь, что установлен Microsoft Excel): " + clean(out);
@@ -3222,15 +3244,13 @@ S queryPcUptime(const S& pcName) {
     while (!host.empty() && host[0] == L'\\') host.erase(0, 1);
     if (!validHost(host)) return L"ошибка: неверное имя";
 
-    S psScript = L"$ProgressPreference='SilentlyContinue'; "
-                 L"$ErrorActionPreference='Stop'; "
+    S psScript = L"$ErrorActionPreference='Stop'; "
                  L"$remotePC='" + escapePsSingleQuote(host) + L"'; "
                  L"$os=Get-CimInstance Win32_OperatingSystem -ComputerName $remotePC; "
                  L"$u=(Get-Date)-$os.LastBootupTime; "
                  L"[Console]::Write(('{0} дн. {1:D2}:{2:D2}:{3:D2}' -f $u.Days,$u.Hours,$u.Minutes,$u.Seconds))";
-    S psCmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encodePowerShellBase64(psScript);
     S out;
-    if (runHiddenCapture(psCmd, 20000, CP_UTF8, out)) {
+    if (runPs(psScript, 20000, out)) {
         S up = extractCleanUptime(out);
         if (!up.empty()) return up;
     }
@@ -3265,7 +3285,7 @@ S queryPcUptime(const S& pcName) {
 // ---------- GUI и многопараметровые чекбокс-фильтры ----------
 enum { ID_REPORTS = 101, ID_BROWSE_REP, ID_SCRIPT, ID_BROWSE_SCR, ID_RUN_SEL, ID_RUN_ALL, ID_IMPORT,
        ID_PING_SEL, ID_PING_ALL, ID_UPTIME_SEL, ID_AD_LOOKUP, ID_EXPORT, ID_IMPORT_FILE, ID_UPD_SOCKETS, ID_UPD_DRIVES,
-       ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG, ID_HINT,
+       ID_SEARCH, ID_LIST, ID_SAVE, ID_ADD, ID_DEL, ID_INFO, ID_PROG,
        ID_FLT_COL1 = 150, ID_FLT_BTN1, ID_FLT_COL2, ID_FLT_BTN2, ID_FLT_COL3, ID_FLT_BTN3, ID_FLT_RESET,
        ID_EDIT0 = 200 };
 const int ID_CONSOLE = 304, ID_FOCUS_SEARCH = 401, ID_SELALL = 402,
@@ -3281,7 +3301,7 @@ struct MultiFilterState {
 };
 
 HWND hMain, hList, hReports, hScript, hSearch, hInfo, hStatus, hEd[9], lblEd[9];
-HWND lblRep, lblScr, lblSearch, grpEdit, grpInfo, chkConsole, lblHint, hProg;
+HWND lblRep, lblScr, lblSearch, grpEdit, grpInfo, chkConsole, hProg;
 HWND hFltCol[3], hFltBtn[3], btnFltReset;
 HWND btnBrRep, btnBrScr, btnRunSel, btnRunAll, btnImport, btnPingSel, btnPingAll, btnUptimeSel, btnAdLookup, btnExport, btnImportFile, btnUpdSockets, btnUpdDrives, btnSave, btnAdd, btnDel;
 HFONT gFont;
@@ -3306,6 +3326,7 @@ static const ULONGLONG AUTO_PING_INTERVAL_MS = 90ULL * 60ULL * 1000ULL;
 struct PingResult { vector<S> names; vector<char> ok; vector<S> ips; };
 struct UptimeResult { vector<S> names; vector<S> uptimes; };
 struct ReportResult { vector<S> failed; int okCount; };
+struct AdResult { vector<Pc> changes; S lastNote; bool pingAfter; };   // changes: имя ПК и только изменённые поля
 
 bool isInQuietNightWindow() {
     time_t now = time(nullptr);
@@ -3888,78 +3909,9 @@ S browseScript() {
     return GetOpenFileNameW(&o) ? S(fn) : S();
 }
 
-atomic<bool> stopFlag(false);
-
-struct RunRes { int code = -1; bool timeout = false, started = false, stopped = false; };
-RunRes runScript(const S& cmdline, const S& dir, DWORD timeoutMs, bool console, const function<void(const string&)>& onOut) {
-    RunRes r;
-    HANDLE rd = 0, wr = 0, nul = 0;
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    DWORD flags = CREATE_SUSPENDED;
-    BOOL inherit = FALSE;
-    if (!console) {
-        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-        CreatePipe(&rd, &wr, &sa, 0);
-        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-        nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, 0);
-        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
-        flags |= CREATE_NO_WINDOW;
-        inherit = TRUE;
-    } else {
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_SHOWNORMAL;
-        flags |= CREATE_NEW_CONSOLE;
-    }
-    PROCESS_INFORMATION pi{};
-    vector<wchar_t> c(cmdline.begin(), cmdline.end());
-    c.push_back(0);
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl{};
-    jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof jl);
-    BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, inherit, flags, nullptr,
-                             dir.empty() ? nullptr : dir.c_str(), &si, &pi);
-    if (wr) CloseHandle(wr);
-    if (ok) {
-        r.started = true;
-        AssignProcessToJobObject(job, pi.hProcess);
-        ResumeThread(pi.hThread);
-        auto drain = [&]() {
-            if (!rd) return;
-            DWORD av = 0;
-            char buf[2048];
-            while (PeekNamedPipe(rd, 0, 0, 0, &av, 0) && av > 0) {
-                DWORD n = 0;
-                if (!ReadFile(rd, buf, min<DWORD>(av, sizeof buf), &n, 0) || !n) break;
-                if (onOut) onOut(string(buf, n));
-            }
-        };
-        DWORD t0 = GetTickCount();
-        for (;;) {
-            drain();
-            if (WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0) break;
-            if (stopFlag) { r.stopped = true; TerminateJobObject(job, 1); break; }
-            if (GetTickCount() - t0 > timeoutMs) { r.timeout = true; TerminateJobObject(job, 1); break; }
-        }
-        drain();
-        DWORD code = 0;
-        GetExitCodeProcess(pi.hProcess, &code);
-        r.code = (int)code;
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-    }
-    CloseHandle(job);
-    if (rd) CloseHandle(rd);
-    if (nul) CloseHandle(nul);
-    return r;
-}
-
 void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
     auto* res = new ReportResult{{}, 0};
-    for (size_t i = 0; i < hosts.size() && !stopFlag; i++) {
+    for (size_t i = 0; i < hosts.size(); i++) {
         PostMessageW(hw, WM_REPORT_PROGRESS, (WPARAM)(i * 6), (LPARAM)(hosts.size() * 6));
         PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Репорт: " + hosts[i] + L" (" + to_wstring(i + 1) + L" из " + to_wstring(hosts.size()) + L")"));
         if (!validHost(hosts[i])) { res->failed.push_back(hosts[i] + L": недопустимое имя"); continue; }
@@ -3977,7 +3929,6 @@ void reportWorker(HWND hw, S script, S dir, vector<S> hosts, bool console) {
         RunRes rr = runScript(cmd, dir, 15 * 60 * 1000, console, onOut);
         S why;
         if (!rr.started) why = L"не удалось запустить скрипт";
-        else if (rr.stopped) why = L"остановлено пользователем";
         else if (rr.timeout) why = L"таймаут (15 мин)";
         else switch (rr.code) {
             case 0: break;
@@ -4044,6 +3995,25 @@ void drvUpdateWorker(HWND hw) {
     auto* res = new DrvUpdateResult(updateDriveDbFromWeb(hw));
     PostMessageW(hw, WM_DRVDB_DONE, 0, (LPARAM)res);
 }
+// Запросы в AD (до двух запусков PowerShell на ПК) идут в фоне, чтобы окно не зависало.
+// В результат попадают только поля, которые изменил AD: правки, сделанные за это время вручную, не затираются.
+void adWorker(HWND hw, vector<Pc> pcs, bool pingAfter) {
+    auto* res = new AdResult{{}, L"", pingAfter};
+    for (size_t i = 0; i < pcs.size(); i++) {
+        PostMessageW(hw, WM_REPORT_PROGRESS, (WPARAM)i, (LPARAM)pcs.size());
+        PostMessageW(hw, WM_STATUS, 0, (LPARAM)new S(L"Запрос данных из AD: " + pcs[i][F_NAME] + L" (" +
+                                                       to_wstring(i + 1) + L" из " + to_wstring(pcs.size()) + L")"));
+        Pc after = pcs[i];
+        S note;
+        enrichPcFromAd(after, note);
+        res->lastNote = note;
+        Pc diff(NF);
+        diff[F_NAME] = pcs[i][F_NAME];
+        for (int f = 0; f < NF; f++) if (f != F_NAME && after[f] != pcs[i][f]) diff[f] = after[f];
+        res->changes.push_back(diff);
+    }
+    PostMessageW(hw, WM_AD_DONE, 0, (LPARAM)res);
+}
 
 void startReport(const vector<S>& hosts) {
     syncCfg();
@@ -4052,7 +4022,6 @@ void startReport(const vector<S>& hosts) {
     if (!fs::exists(sp, ec)) { info(L"Скрипт не найден: " + cfg.script + L"\n\nУкажите путь к report.cmd в верхней строке."); return; }
     if (hosts.empty()) return;
     bool console = SendMessageW(chkConsole, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    stopFlag = false;
     setBusy(true);
     setStatus(L"Репорт: 0 / " + to_wstring(hosts.size()));
     setProgress(0, hosts.size() * 6);
@@ -4099,6 +4068,13 @@ void startPingWithOptions(const vector<S>& names, bool chainUptime, bool silent)
     setProgress(0, names.size());
     thread(pingWorker, hMain, names).detach();
 }
+void startAdLookup(const vector<Pc>& pcs, bool pingAfter) {
+    if (pcs.empty()) return;
+    setBusy(true);
+    setStatus(L"Запрос данных из AD: 0 / " + to_wstring(pcs.size()));
+    setProgress(0, pcs.size());
+    thread(adWorker, hMain, pcs, pingAfter).detach();
+}
 void startUptimeForNames(const vector<S>& names) {
     if (names.empty()) return;
     setBusy(true);
@@ -4127,18 +4103,9 @@ void doAdLookupForSelected() {
     syncCfg();
     auto sel = selectedDb();
     if (sel.empty()) { info(L"Выберите компьютеры в списке."); return; }
-
-    int updatedCount = 0;
-    S lastNote;
-    for (int idx : sel) {
-        S note;
-        enrichPcFromAd(db[idx], note);
-        lastNote = note;
-        updatedCount++;
-    }
-    saveDb();
-    refreshList();
-    setStatus(L"Запрос данных из AD выполнен для ПК: " + to_wstring(updatedCount) + lastNote);
+    vector<Pc> pcs;
+    for (int idx : sel) pcs.push_back(db[idx]);
+    startAdLookup(pcs, false);
 }
 void doSave() {
     auto sel = selectedRows();
@@ -4147,14 +4114,12 @@ void doSave() {
     Pc& p = db[idx];
     S newName = clean(getText(hEd[8]));
     if (newName.empty()) { info(L"Имя ПК не может быть пустым."); return; }
-    if (lower(newName) != lower(p[F_NAME])) {
-        int dup = findByName(newName);
-        if (dup >= 0 && dup != idx) {
-            info(L"Компьютер с именем «" + newName + L"» уже существует в базе.");
-            return;
-        }
-        p[F_NAME] = newName;
+    int dup = findByName(newName);
+    if (dup >= 0 && dup != idx) {
+        info(L"Компьютер с именем «" + newName + L"» уже существует в базе.");
+        return;
     }
+    p[F_NAME] = newName;   // в том числе когда изменился только регистр букв
     for (int i = 0; i < 7; i++) p[EDF[i]] = clean(getText(hEd[i]));
     p[F_NOTE] = cleanNote(getText(hEd[7]));
     sortDbByName();
@@ -4243,18 +4208,13 @@ void doAdd() {
 
     Pc p(NF);
     p[F_NAME] = n;
-    S adNote;
-    setStatus(L"Добавлен: " + n + L". Запрос данных из AD...");
-    enrichPcFromAd(p, adNote);
-
     db.push_back(p);
     sortDbByName();
     saveDb();
 
     refreshList();
     selectByName(n, true);
-    setStatus(L"Добавлен: " + n + adNote + L". Проверяется ping...");
-    startPingWithOptions({n}, true, false);
+    startAdLookup({p}, true);   // после AD - ping и время работы
 }
 bool setClipboard(const S& t) {
     if (!OpenClipboard(hMain)) return false;
@@ -4781,6 +4741,29 @@ LRESULT CALLBACK WndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
         setStatus(L"Ping и время работы ПК обновлены: " + to_wstring(total));
         return 0;
     }
+    case WM_AD_DONE: {
+        auto* r = (AdResult*)lp;
+        vector<S> names;
+        for (const Pc& c : r->changes) {
+            names.push_back(c[F_NAME]);
+            int i = findByName(c[F_NAME]);
+            if (i < 0) continue;
+            for (int f = 0; f < NF; f++) if (f != F_NAME && !c[f].empty()) db[i][f] = c[f];
+        }
+        S note = r->lastNote;
+        bool pingAfter = r->pingAfter;
+        delete r;
+        saveDb();
+        setBusy(false);
+        refreshList();
+        if (pingAfter) {
+            setStatus(L"Добавлен: " + (names.empty() ? S() : names[0]) + note + L". Проверяется ping...");
+            startPingWithOptions(names, true, false);
+        } else {
+            setStatus(L"Запрос данных из AD выполнен для ПК: " + to_wstring(names.size()) + note);
+        }
+        return 0;
+    }
     case WM_SOCKETS_DONE: {
         auto* r = (SocketWebUpdateResult*)lp;
         reloadSocketCache();
@@ -4870,6 +4853,19 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
         o << toUtf8(t);
         if (gsdb) sqlite3_close(gsdb);
         return 0;
+    }
+
+    // Две копии над одной базой стёрли бы изменения друг друга: сохранение переписывает всю таблицу.
+    // Мьютекс держится открытым до выхода из программы. shortcut: защищает только на одном ПК, не через сетевую папку.
+    {
+        error_code ec;
+        S mtxName = L"pcbase:" + lower(fs::absolute(DBFILE, ec).wstring());
+        replace(mtxName.begin(), mtxName.end(), L'\\', L'/');
+        if (CreateMutexW(nullptr, FALSE, mtxName.c_str()) && GetLastError() == ERROR_ALREADY_EXISTS) {
+            MessageBoxW(0, L"Программа уже запущена с этой базой (pcbase.sqlite3). Используйте открытое окно.",
+                        L"pcbase", MB_ICONINFORMATION);
+            return 0;
+        }
     }
 
     WSADATA wsa;

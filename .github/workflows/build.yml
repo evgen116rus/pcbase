@@ -12,19 +12,15 @@ jobs:
       - uses: actions/checkout@v4
 
       # SQLite (amalgamation). Если sqlite3.c и sqlite3.h уже лежат в репозитории - используются они.
+      # Архив сверяется по SHA-256: чужой код не должен попасть в pcbase.exe. При смене версии обновите и сумму.
       - name: Get SQLite
         shell: bash
         run: |
           if [ ! -f sqlite3.c ] || [ ! -f sqlite3.h ]; then
-            ok=0
-            curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460000.zip \
-              && powershell -NoProfile -Command "Expand-Archive -Force sqlite.zip -DestinationPath sqlite_tmp" \
-              && cp sqlite_tmp/*/sqlite3.c sqlite_tmp/*/sqlite3.h . && ok=1
-            if [ "$ok" != "1" ]; then
-              echo "sqlite.org недоступен, берём запасную копию"
-              curl -fsSL -o sqlite3.c https://raw.githubusercontent.com/azadkuh/sqlite-amalgamation/master/sqlite3.c
-              curl -fsSL -o sqlite3.h https://raw.githubusercontent.com/azadkuh/sqlite-amalgamation/master/sqlite3.h
-            fi
+            curl -fsSL -o sqlite.zip https://www.sqlite.org/2024/sqlite-amalgamation-3460000.zip
+            echo "712a7d09d2a22652fb06a49af516e051979a3984adb067da86760e60ed51a7f5  sqlite.zip" | sha256sum -c -
+            powershell -NoProfile -Command "Expand-Archive -Force sqlite.zip -DestinationPath sqlite_tmp"
+            cp sqlite_tmp/*/sqlite3.c sqlite_tmp/*/sqlite3.h .
           fi
           ls -la sqlite3.c sqlite3.h
 
@@ -35,6 +31,19 @@ jobs:
           gcc -O2 -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -c sqlite3.c -o sqlite3.o
           g++ -std=c++17 -O2 -static -mwindows -I. pcbase.cpp pcbase_res.o sqlite3.o -o pcbase.exe \
             -lcomctl32 -lcomdlg32 -lshell32 -lole32 -liphlpapi -lws2_32
+
+      # Разбор репорта AIDA64: pcbase.exe --dump пишет все поля, каждая строка из .expected должна в них быть.
+      - name: Test report parser
+        shell: bash
+        run: |
+          ./pcbase.exe --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
+          tr -d '\r' < dump.txt > got.txt
+          cat got.txt
+          fail=0
+          while IFS= read -r line; do
+            grep -qxF -- "$line" got.txt || { echo "НЕТ СТРОКИ: $line"; fail=1; }
+          done < tests/report_TESTPC.expected
+          exit $fail
 
       - uses: actions/upload-artifact@v4
         with:
