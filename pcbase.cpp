@@ -2459,6 +2459,37 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
 }
 
 // ---------- импорт / экспорт списка компьютеров (txt, csv, xls, xlsx) ----------
+// ---------- защита CSV от внедрения формул ----------
+// Excel воспринимает ячейку CSV, начинающуюся с «=», «+», «-» или «@», как формулу. Чтобы значение из списка
+// (например, ФИО или примечание) не превратилось в формулу при открытии экспорта, перед таким значением
+// ставится апостроф: Excel показывает его как обычный текст. Обычные числа (в том числе отрицательные) не меняются.
+static bool csvIsPlainNumber(const S& v) {
+    size_t i = 0;
+    if (i < v.size() && (v[i] == L'+' || v[i] == L'-')) i++;
+    size_t digits = 0;
+    while (i < v.size() && v[i] >= L'0' && v[i] <= L'9') { i++; digits++; }
+    if (i < v.size() && (v[i] == L'.' || v[i] == L',')) {
+        i++;
+        while (i < v.size() && v[i] >= L'0' && v[i] <= L'9') { i++; digits++; }
+    }
+    return digits > 0 && i == v.size();
+}
+static S csvNeutralize(const S& v) {
+    if (v.empty()) return v;
+    wchar_t c = v[0];
+    bool danger = (c == L'=' || c == L'@' || c == L'\t' || c == L'\r');
+    if (!danger && (c == L'+' || c == L'-')) danger = !csvIsPlainNumber(v);
+    return danger ? L"'" + v : v;
+}
+// Обратное действие при импорте: убирает апостроф, добавленный экспортом, чтобы значения не искажались при обмене файлами.
+static S csvRestore(const S& v) {
+    if (v.size() >= 2 && v[0] == L'\'') {
+        wchar_t n = v[1];
+        if (n == L'=' || n == L'@' || n == L'+' || n == L'-' || n == L'\t' || n == L'\r') return v.substr(1);
+    }
+    return v;
+}
+
 vector<vector<S>> parseCsv(const S& text, wchar_t delim) {
     vector<vector<S>> rows; vector<S> row; S field; bool inq = false;
     auto endRow = [&]() {
@@ -3055,7 +3086,7 @@ ListImport importListFile(const fs::path& path) {
     for (size_t i = start; i < rows.size(); i++) {
         Pc p(NF);
         for (size_t c = 0; c < rows[i].size() && c < map.size(); c++)
-            if (map[c] >= 0 && !rows[i][c].empty()) p[map[c]] = (map[c] == F_NOTE) ? cleanNote(rows[i][c]) : clean(rows[i][c]);
+            if (map[c] >= 0 && !rows[i][c].empty()) p[map[c]] = (map[c] == F_NOTE) ? cleanNote(csvRestore(rows[i][c])) : clean(csvRestore(rows[i][c]));
         S name = p[F_NAME];
         if (name.empty() || name[0] == L'#') { res.skipped++; continue; }
         S ln = lower(name);
@@ -4395,7 +4426,7 @@ static bool writeCsvFile(const fs::path& dest, const vector<vector<S>>& rows, S&
         for (size_t c = 0; c < row.size(); c++) {
             if (c) t += L';';
             t += L'"';
-            for (wchar_t ch : row[c]) { if (ch == L'"') t += L'"'; t += ch; }
+            for (wchar_t ch : csvNeutralize(row[c])) { if (ch == L'"') t += L'"'; t += ch; }   // формулы нейтрализуются
             t += L'"';
         }
         t += L"\r\n";
