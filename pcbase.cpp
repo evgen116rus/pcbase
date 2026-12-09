@@ -2166,7 +2166,8 @@ Pc parseReport(const fs::path& path) {
                 if (K(L"Текущая частота") && r[F_RAMFREQ].empty()) r[F_RAMFREQ] = val;
                 if (K(L"Размер") && wcstod(val.c_str(), nullptr) > 0) ramSlots++;
             }
-       }       } else if (sect == L"SPD") {
+       } else if (sect == L"SPD") {
+            } else if (sect == L"SPD") {
             if (K(L"Скорость памяти (XMP)") || K(L"Скорость памяти") || K(L"Memory Speed")) {
                 S n, d; splitParen(val, n, d);          // «DDR4-3200 (1600 МГц)» -> n, d
                 S f = !d.empty() ? d : n;
@@ -2176,8 +2177,7 @@ Pc parseReport(const fs::path& path) {
                 }
             }
         } else if (sect == L"Монитор" && !mons.empty()) {
-
-
+        
         } else if (sect == L"Монитор" && !mons.empty()) {
             Mon& m = mons.back();
             if (K(L"Модель")) m.model = val;
