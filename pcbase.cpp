@@ -1220,13 +1220,18 @@ S resolveIface(const S& fromSummary, const S& model, const map<S, S>& ata, const
     for (auto& a : aspiNvme) if (a.size() > 3 && nm.find(a) == 0) return L"M.2 (NVMe)";
     return guessIface(model);
 }
+static bool hasZeroRpm(const S& lo) {
+    for (size_t p = lo.find(L"0 rpm"); p != S::npos; p = lo.find(L"0 rpm", p + 1))
+        if (p == 0 || !iswdigit(lo[p - 1])) return true;
+    return false;
+}
 
 static S classifyHddOrSsd(const S& text) {
     S lo = lower(text);
     if (lo.empty()) return L"";
     if (lo.find(L"ssd") != S::npos || lo.find(L"nvme") != S::npos ||
         lo.find(L"solid state") != S::npos || lo.find(L"твердотельн") != S::npos ||
-        lo.find(L"non-rotational") != S::npos || lo.find(L"0 rpm") != S::npos)
+        lo.find(L"non-rotational") != S::npos || hasZeroRpm(lo))
         return L"SSD";
     if (lo.find(L"hdd") != S::npos || lo.find(L"hard disk") != S::npos ||
         lo.find(L"жесткий диск") != S::npos || lo.find(L"жёсткий диск") != S::npos ||
@@ -1722,6 +1727,13 @@ static DrvHit drvLookup(const string& modelRaw) {
     for (const char* pre : {"nvme ", "ata ", "scsi ", "sata ", "usb "}) {
         if (drvLowerAscii(s).rfind(pre, 0) == 0) { s = drvTrim(s.substr(strlen(pre))); break; }
     }
+// хвост « ATA Device» от AIDA64 мешает точному совпадению — срезаем
+    {
+        string lowS = drvLowerAscii(s);
+        size_t p = lowS.find(" ata device");
+        if (p != string::npos) s = drvTrim(s.substr(0, p));
+    }
+
     if (drvNorm(s).size() < 3) return hit;
 
     lock_guard<mutex> g(gDrvMtx);
