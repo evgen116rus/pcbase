@@ -2037,6 +2037,7 @@ Pc parseReport(const fs::path& path) {
     wistringstream ss(decode(readFile(path))); S line;
     S sect, sub;
     int ramSlots = 0;
+S xmpFreq;          // частота из строки «Скорость памяти (XMP)»
     struct Dk { S model, size, iface, dtype; };
     // «модель (объём, интерфейс)» из строки «Дисковый накопитель»
     auto parseDiskLine = [](const S& val) {
@@ -2166,12 +2167,15 @@ Pc parseReport(const fs::path& path) {
                 if (K(L"Размер") && wcstod(val.c_str(), nullptr) > 0) ramSlots++;
             }
        } else if (sect == L"SPD") {
-            if (K(L"Скорость памяти") || K(L"Memory Speed")) {
-                S n, d; splitParen(val, n, d);          // «DDR2-800 (400 МГц)» -> n, d
+                        if (K(L"Скорость памяти (XMP)") || K(L"Скорость памяти") || K(L"Memory Speed")) {
+                S n, d; splitParen(val, n, d);          // «DDR4-3200 (1600 МГц)» -> n, d
                 S f = !d.empty() ? d : n;
-                if (r[F_RAMFREQ].empty() &&
-                    (has(f, L"МГц") || has(f, L"MHz") || has(f, L"MT/s")))
-                    r[F_RAMFREQ] = f;                   // запишет «400 МГц»
+                if (has(f, L"МГц") || has(f, L"MHz") || has(f, L"MT/s")) {
+                    if (r[F_RAMFREQ].empty()) r[F_RAMFREQ] = f;
+                    if (K(L"Скорость памяти (XMP)")) xmpFreq = f;   // запоминаем XMP отдельно
+                }
+            }
+
             }
         } else if (sect == L"Монитор" && !mons.empty()) {
 
@@ -2257,6 +2261,7 @@ Pc parseReport(const fs::path& path) {
 
     if (r[F_RAMTYPE].empty() && !ddrFound.empty()) r[F_RAMTYPE] = joinList(ddrFound);
     if (ramSlots > 0) r[F_RAMSLOTS] = to_wstring(ramSlots);
+    if (!xmpFreq.empty()) r[F_RAMFREQ] = xmpFreq;   // XMP имеет приоритет над обычной «Скорость памяти»
     r[F_GPU] = joinList(gpuM);
     r[F_VRAM] = joinList(gpuV);
     r[F_DISKCNT] = dm.empty() ? L"" : to_wstring(dm.size());
