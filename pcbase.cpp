@@ -2165,6 +2165,16 @@ Pc parseReport(const fs::path& path) {
                 if (K(L"Текущая частота") && r[F_RAMFREQ].empty()) r[F_RAMFREQ] = val;
                 if (K(L"Размер") && wcstod(val.c_str(), nullptr) > 0) ramSlots++;
             }
+       } else if (sect == L"SPD") {
+            if (K(L"Скорость памяти") || K(L"Memory Speed")) {
+                S n, d; splitParen(val, n, d);          // «DDR2-800 (400 МГц)» -> n, d
+                S f = !d.empty() ? d : n;
+                if (r[F_RAMFREQ].empty() &&
+                    (has(f, L"МГц") || has(f, L"MHz") || has(f, L"MT/s")))
+                    r[F_RAMFREQ] = f;                   // запишет «400 МГц»
+            }
+        } else if (sect == L"Монитор" && !mons.empty()) {
+
         } else if (sect == L"Монитор" && !mons.empty()) {
             Mon& m = mons.back();
             if (K(L"Модель")) m.model = val;
