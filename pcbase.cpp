@@ -267,7 +267,7 @@ static const CpuSocketEntry kBuiltinCpuSockets[] = {
     {L"Pentium E6700", L"LGA775", 2010}, {L"Pentium E6800", L"LGA775", 2011},
     {L"Core 2 Duo E4300", L"LGA775", 2007}, {L"Core 2 Duo E4500", L"LGA775", 2007},
     {L"Core 2 Duo E4600", L"LGA775", 2007}, {L"Core 2 Duo E4700", L"LGA775", 2008},
-    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"LGA775", 2006},
+    {L"Core 2 Duo E6300", L"LGA775", 2006}, {L"Core 2 Duo E6400", L"L"LGA775", 2006},
     {L"Core 2 Duo E6550", L"LGA775", 2007}, {L"Core 2 Duo E6600", L"LGA775", 2006},
     {L"Core 2 Duo E6750", L"LGA775", 2007}, {L"Core 2 Duo E6850", L"LGA775", 2007},
     {L"Core 2 Duo E7200", L"LGA775", 2008}, {L"Core 2 Duo E7300", L"LGA775", 2008},
@@ -795,10 +795,12 @@ static S parseOsArch(const S& text) {
     S lo = lower(text);
     if (lo.empty()) return L"";
     if (lo.find(L"64-bit") != S::npos || lo.find(L"64 бит") != S::npos ||
-        lo.find(L"x64") != S::npos || lo.find(L"amd64") != S::npos || lo.find(L"ia64") != S::npos)
+        lo.find(L"x64") != S::npos || lo.find(L"amd64") != S::npos || lo.find(L"ia64") != S::npos ||
+        lo.find(L"win64") != S::npos)
         return L"x64";
     if (lo.find(L"32-bit") != S::npos || lo.find(L"32 бит") != S::npos ||
-        lo.find(L"x86") != S::npos || lo.find(L"i386") != S::npos || lo.find(L"i686") != S::npos)
+        lo.find(L"x86") != S::npos || lo.find(L"i386") != S::npos || lo.find(L"i686") != S::npos ||
+        lo.find(L"win32") != S::npos)
         return L"x86";
     return L"";
 }
@@ -865,6 +867,41 @@ S osVersionBuild(const S& full, const S& productHint = L"") {
 }
 struct Mon { S model, name, diag, sn; };
 
+static bool extractKeyVal(const S& l2, S& key, S& val) {
+    size_t g = l2.find(L'\t'), g2 = l2.find(L"  ");
+    size_t pos = S::npos;
+    if (g != S::npos && g2 != S::npos) pos = min(g, g2);
+    else if (g != S::npos) pos = g;
+    else if (g2 != S::npos) pos = g2;
+    if (pos != S::npos) {
+        key = lower(trim(l2.substr(0, pos)));
+        val = clean(l2.substr(pos));
+        return !key.empty() && !val.empty();
+    }
+    static const wchar_t* knownKeys[] = {
+        L"тип ос", L"архитектура ос", L"разрядность ос", L"тип ядра ос",
+        L"операционная система", L"версия ос", L"версия windows",
+        L"тип цп", L"системная плата", L"первичный адрес ip", L"системная память",
+        L"видеоадаптер", L"дисковый накопитель", L"текущая частота", L"размер",
+        L"модель", L"имя монитора", L"серийный номер", L"макс. видимая область экрана",
+        L"тип устройства"
+    };
+    S lo = lower(l2);
+    for (const wchar_t* k : knownKeys) {
+        S ks(k);
+        if (lo.rfind(ks, 0) == 0 && lo.size() > ks.size()) {
+            size_t i = ks.size();
+            if (lo[i] == L':' || lo[i] == L'=' || iswspace(lo[i])) {
+                while (i < l2.size() && (l2[i] == L':' || l2[i] == L'=' || iswspace(l2[i]))) i++;
+                key = ks;
+                val = clean(l2.substr(i));
+                return !val.empty();
+            }
+        }
+    }
+    return false;
+}
+
 Pc parseReport(const fs::path& path) {
     Pc r(NF);
     wistringstream ss(decode(readFile(path))); S line;
@@ -875,7 +912,7 @@ Pc parseReport(const fs::path& path) {
     vector<S> gpuM, gpuV, aspiNvme, ddrFound;
     vector<Mon> mons;
     map<S, S> ataType, ataKind;
-    S ataModel, osFull, osAlt, osArch;
+    S ataModel, osFull, osAlt, osArch, anyArch;
     while (getline(ss, line)) {
         S t = trim(line);
         if (t.empty()) continue;
@@ -901,14 +938,15 @@ Pc parseReport(const fs::path& path) {
         }
         size_t a = line.find_first_not_of(L" \t|");
         S l2 = trim(line.substr(a));
-        size_t g = l2.find(L'\t'), g2 = l2.find(L"  ");
-        if (g == S::npos || (g2 != S::npos && g2 < g)) g = g2;
-        if (g == S::npos) continue;
-        S key = lower(trim(l2.substr(0, g))), val = clean(l2.substr(g));
-        if (val.empty()) continue;
+        S key, val;
+        if (!extractKeyVal(l2, key, val)) continue;
         auto K = [&](const wchar_t* k) { return key == lower(k); };
 
-        if (osArch.empty() && (K(L"Тип ОС") || K(L"Архитектура ОС") || K(L"Разрядность ОС") || K(L"Операционная система"))) {
+        if (anyArch.empty() && (sect.rfind(L"Операционная система", 0) == 0 || sect.rfind(L"Суммарная информация", 0) == 0)) {
+            S arch = parseOsArch(l2);
+            if (!arch.empty()) anyArch = arch;
+        }
+        if (osArch.empty() && (K(L"Тип ОС") || K(L"Архитектура ОС") || K(L"Разрядность ОС") || K(L"Тип ядра ОС") || K(L"Операционная система"))) {
             S arch = parseOsArch(val);
             if (!arch.empty()) osArch = arch;
         }
@@ -968,6 +1006,7 @@ Pc parseReport(const fs::path& path) {
     }
 
     if (osArch.empty()) osArch = parseOsArch(r[F_OS] + L" " + osFull + L" " + osAlt);
+    if (osArch.empty()) osArch = anyArch;
     r[F_OSBIT] = osArch;
 
     vector<S> mm, md, ms, dm, ds, di, dt;
