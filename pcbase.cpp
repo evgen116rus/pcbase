@@ -2037,7 +2037,7 @@ Pc parseReport(const fs::path& path) {
     wistringstream ss(decode(readFile(path))); S line;
     S sect, sub;
     int ramSlots = 0;
-S xmpFreq;          // частота из строки «Скорость памяти (XMP)»
+    S xmpFreq;          // частота из строки «Скорость памяти (XMP)»
     struct Dk { S model, size, iface, dtype; };
     // «модель (объём, интерфейс)» из строки «Дисковый накопитель»
     auto parseDiskLine = [](const S& val) {
@@ -2166,8 +2166,8 @@ S xmpFreq;          // частота из строки «Скорость па�
                 if (K(L"Текущая частота") && r[F_RAMFREQ].empty()) r[F_RAMFREQ] = val;
                 if (K(L"Размер") && wcstod(val.c_str(), nullptr) > 0) ramSlots++;
             }
-       } else if (sect == L"SPD") {
-                        if (K(L"Скорость памяти (XMP)") || K(L"Скорость памяти") || K(L"Memory Speed")) {
+       }       } else if (sect == L"SPD") {
+            if (K(L"Скорость памяти (XMP)") || K(L"Скорость памяти") || K(L"Memory Speed")) {
                 S n, d; splitParen(val, n, d);          // «DDR4-3200 (1600 МГц)» -> n, d
                 S f = !d.empty() ? d : n;
                 if (has(f, L"МГц") || has(f, L"MHz") || has(f, L"MT/s")) {
@@ -2175,9 +2175,8 @@ S xmpFreq;          // частота из строки «Скорость па�
                     if (K(L"Скорость памяти (XMP)")) xmpFreq = f;   // запоминаем XMP отдельно
                 }
             }
-
-            }
         } else if (sect == L"Монитор" && !mons.empty()) {
+
 
         } else if (sect == L"Монитор" && !mons.empty()) {
             Mon& m = mons.back();
@@ -2261,7 +2260,7 @@ S xmpFreq;          // частота из строки «Скорость па�
 
     if (r[F_RAMTYPE].empty() && !ddrFound.empty()) r[F_RAMTYPE] = joinList(ddrFound);
     if (ramSlots > 0) r[F_RAMSLOTS] = to_wstring(ramSlots);
-    if (!xmpFreq.empty()) r[F_RAMFREQ] = xmpFreq;   // XMP имеет приоритет над обычной «Скорость памяти»
+        if (!xmpFreq.empty()) r[F_RAMFREQ] = xmpFreq;   // XMP имеет приоритет над «Текущей частотой» и «Скоростью памяти»
     r[F_GPU] = joinList(gpuM);
     r[F_VRAM] = joinList(gpuV);
     r[F_DISKCNT] = dm.empty() ? L"" : to_wstring(dm.size());
