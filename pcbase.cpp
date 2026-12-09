@@ -88,6 +88,9 @@ static const wchar_t* INI = L"pcbase.ini";
 static const wchar_t* DBFILE = L"pcbase.sqlite3";
 static const wchar_t* SOCKDBFILE = L"sockets.sqlite3";
 static const wchar_t* SOCKSEED = L"sockets_seed.csv";
+static const wchar_t* MONDBFILE = L"monitors.sqlite3";      // справочник моделей мониторов
+static const wchar_t* MONSEED = L"monitors_seed.csv";        // свои модели: код;название;диагональ;год
+static const wchar_t* USERDBFILE = L"users.sqlite3";         // данные о пользователях (отдельная база)
 static const wchar_t* SOCKURLS = L"sockets_urls.txt";
 static const wchar_t* SOCKLOGFILE = L"sockets_update.log";
 static const wchar_t* DRVDBFILE = L"hddssd.sqlite3";        // база моделей HDD/SSD
@@ -95,6 +98,7 @@ static const wchar_t* DRVLOGFILE = L"hddssd_update.log";
 static const wchar_t* OLD_TSV = L"pcbase.tsv";
 sqlite3* gdb = nullptr;
 sqlite3* gsdb = nullptr;
+sqlite3* gmdb = nullptr;
 vector<Pc> db;
 
 struct CpuSocketEntry {
@@ -985,6 +989,899 @@ SocketWebUpdateResult updateSocketsFromWeb(HWND hw) {
     return res;
 }
 
+// ---------- офлайн-справочник моделей мониторов (monitors.sqlite3) ----------
+// Из репорта берётся код модели (например SM1920NR), в основную базу пишется название (Samsung E1920NR) и диагональ.
+struct MonitorEntry {
+    const wchar_t* codes;      // коды модели через «|»: как в репорте и маркетинговые
+    const wchar_t* name;       // название для основной базы
+    const wchar_t* diag;       // диагональ, дюймы
+    int year;
+};
+static const int MON_DATA_VERSION = 1;
+static const MonitorEntry kBuiltinMonitors[] = {
+    {L"E1920NR|SM1920NR", L"Samsung E1920NR", L"19", 2010},
+    {L"E1920|SM1920", L"Samsung E1920", L"19", 2010},
+    {L"B1940", L"Samsung B1940", L"19", 2009},
+    {L"B1930", L"Samsung B1930", L"19", 2009},
+    {L"B2240", L"Samsung B2240", L"21.5", 2010},
+    {L"B2340", L"Samsung B2340", L"23", 2010},
+    {L"P2270", L"Samsung P2270", L"21.5", 2011},
+    {L"P2370", L"Samsung P2370", L"23", 2011},
+    {L"2043NW", L"Samsung 2043NW", L"20", 2009},
+    {L"2243NW", L"Samsung 2243NW", L"22", 2009},
+    {L"2243BW", L"Samsung 2243BW", L"22", 2009},
+    {L"2494HM", L"Samsung 2494HM", L"24", 2010},
+    {L"S19A100N", L"Samsung S19A100N", L"18.5", 2011},
+    {L"S19A300N", L"Samsung S19A300N", L"18.5", 2011},
+    {L"S19B300N", L"Samsung S19B300N", L"18.5", 2012},
+    {L"S19C200N", L"Samsung S19C200N", L"18.5", 2012},
+    {L"S19C150F", L"Samsung S19C150F", L"18.5", 2012},
+    {L"S19D300NY", L"Samsung S19D300NY", L"18.5", 2014},
+    {L"S19F350", L"Samsung S19F350", L"18.5", 2016},
+    {L"S20A300B", L"Samsung S20A300B", L"20", 2011},
+    {L"S22A100N", L"Samsung S22A100N", L"21.5", 2011},
+    {L"S22A300B", L"Samsung S22A300B", L"21.5", 2011},
+    {L"S22A350H", L"Samsung S22A350H", L"21.5", 2011},
+    {L"S22A450BW", L"Samsung S22A450BW", L"22", 2011},
+    {L"S22B300B", L"Samsung S22B300B", L"21.5", 2012},
+    {L"S22B350H", L"Samsung S22B350H", L"21.5", 2012},
+    {L"S22C200B", L"Samsung S22C200B", L"21.5", 2012},
+    {L"S22C300H", L"Samsung S22C300H", L"21.5", 2012},
+    {L"S22D300NY", L"Samsung S22D300NY", L"21.5", 2014},
+    {L"S22D300H", L"Samsung S22D300H", L"21.5", 2014},
+    {L"S22E200B", L"Samsung S22E200B", L"21.5", 2014},
+    {L"S22E310HY", L"Samsung S22E310HY", L"21.5", 2015},
+    {L"S22E450M", L"Samsung S22E450M", L"21.5", 2015},
+    {L"S22F350FH", L"Samsung S22F350FH", L"21.5", 2016},
+    {L"S22F352FHI", L"Samsung S22F352FHI", L"21.5", 2016},
+    {L"S23A350H", L"Samsung S23A350H", L"23", 2011},
+    {L"S23C350H", L"Samsung S23C350H", L"23", 2012},
+    {L"S24A350H", L"Samsung S24A350H", L"23.6", 2011},
+    {L"S24B350H", L"Samsung S24B350H", L"23.6", 2012},
+    {L"S24C450BW", L"Samsung S24C450BW", L"24", 2012},
+    {L"S24C350H", L"Samsung S24C350H", L"23.6", 2012},
+    {L"S24D300H", L"Samsung S24D300H", L"23.6", 2014},
+    {L"S24D391HL", L"Samsung S24D391HL", L"23.6", 2014},
+    {L"S24E200BL", L"Samsung S24E200BL", L"23.6", 2014},
+    {L"S24E310HL", L"Samsung S24E310HL", L"23.6", 2015},
+    {L"S24E450M", L"Samsung S24E450M", L"24", 2015},
+    {L"S24F350FH", L"Samsung S24F350FH", L"23.5", 2016},
+    {L"S24F356FHI", L"Samsung S24F356FHI", L"23.5", 2016},
+    {L"S24H850QF", L"Samsung S24H850QF", L"23.8", 2017},
+    {L"S27A350H", L"Samsung S27A350H", L"27", 2011},
+    {L"S27D390H", L"Samsung S27D390H", L"27", 2014},
+    {L"S27E330H", L"Samsung S27E330H", L"27", 2015},
+    {L"S27F350FH", L"Samsung S27F350FH", L"27", 2016},
+    {L"S27H850QF", L"Samsung S27H850QF", L"27", 2017},
+    {L"S27R350FH", L"Samsung S27R350FH", L"27", 2019},
+    {L"U28E590D", L"Samsung U28E590D", L"28", 2015},
+    {L"U28D590D", L"Samsung U28D590D", L"28", 2014},
+    {L"U32J590UQ", L"Samsung U32J590UQ", L"31.5", 2018},
+    {L"S32D850T", L"Samsung S32D850T", L"32", 2014},
+    {L"C24F390FH", L"Samsung C24F390FH", L"23.5", 2016},
+    {L"C24F396FHI", L"Samsung C24F396FHI", L"23.5", 2016},
+    {L"C27F390FH", L"Samsung C27F390FH", L"27", 2016},
+    {L"C27F396FHI", L"Samsung C27F396FHI", L"27", 2016},
+    {L"C27H800FC", L"Samsung C27H800FC", L"27", 2016},
+    {L"C32F391FW", L"Samsung C32F391FW", L"31.5", 2016},
+    {L"LS19F350", L"Samsung LS19F350", L"18.5", 2016},
+    {L"LS22F350FHI", L"Samsung LS22F350FHI", L"21.5", 2016},
+    {L"LS24F350FHI", L"Samsung LS24F350FHI", L"23.5", 2016},
+    {L"LS27F350FHI", L"Samsung LS27F350FHI", L"27", 2016},
+    {L"LS22R350FHI", L"Samsung LS22R350FHI", L"21.5", 2019},
+    {L"LS24R350FHI", L"Samsung LS24R350FHI", L"23.8", 2019},
+    {L"LS27R350FHI", L"Samsung LS27R350FHI", L"27", 2019},
+    {L"LS24C360EAI", L"Samsung LS24C360EAI", L"23.5", 2019},
+    {L"LS24C366EAI", L"Samsung LS24C366EAI", L"23.5", 2019},
+    {L"LS27C366EAI", L"Samsung LS27C366EAI", L"27", 2019},
+    {L"LS24D300GA", L"Samsung LS24D300GA", L"23.8", 2021},
+    {L"LS24AG320NI", L"Samsung LS24AG320NI", L"23.8", 2020},
+    {L"LS27AG320NI", L"Samsung LS27AG320NI", L"27", 2020},
+    {L"LS27AM500NI", L"Samsung LS27AM500NI", L"27", 2021},
+    {L"LF24T350FH", L"Samsung LF24T350FH", L"23.8", 2020},
+    {L"LF27T350FH", L"Samsung LF27T350FH", L"27", 2020},
+    {L"LS24A336NH", L"Samsung LS24A336NH", L"23.8", 2022},
+    {L"E1910H", L"Dell E1910H", L"18.5", 2009},
+    {L"E1911", L"Dell E1911", L"18.5", 2011},
+    {L"E1912H", L"Dell E1912H", L"18.5", 2011},
+    {L"E1913", L"Dell E1913", L"19", 2013},
+    {L"E1914H", L"Dell E1914H", L"18.5", 2014},
+    {L"E1916H", L"Dell E1916H", L"18.5", 2016},
+    {L"E1920H", L"Dell E1920H", L"18.5", 2019},
+    {L"E2010H", L"Dell E2010H", L"20", 2009},
+    {L"E2011H", L"Dell E2011H", L"20", 2011},
+    {L"E2012H", L"Dell E2012H", L"20", 2011},
+    {L"E2014H", L"Dell E2014H", L"19.5", 2013},
+    {L"E2016H", L"Dell E2016H", L"19.5", 2016},
+    {L"E2020H", L"Dell E2020H", L"19.5", 2019},
+    {L"E2210", L"Dell E2210", L"22", 2009},
+    {L"E2211H", L"Dell E2211H", L"21.5", 2010},
+    {L"E2213H", L"Dell E2213H", L"21.5", 2012},
+    {L"E2214H", L"Dell E2214H", L"21.5", 2013},
+    {L"E2216H", L"Dell E2216H", L"21.5", 2016},
+    {L"E2216HV", L"Dell E2216HV", L"21.5", 2016},
+    {L"E2218HN", L"Dell E2218HN", L"21.5", 2018},
+    {L"E2219HN", L"Dell E2219HN", L"21.5", 2019},
+    {L"E2220H", L"Dell E2220H", L"21.5", 2020},
+    {L"E2222H", L"Dell E2222H", L"21.5", 2021},
+    {L"E2225H", L"Dell E2225H", L"21.5", 2024},
+    {L"E2310H", L"Dell E2310H", L"23", 2009},
+    {L"E2311H", L"Dell E2311H", L"23", 2010},
+    {L"E2313H", L"Dell E2313H", L"23", 2012},
+    {L"E2314H", L"Dell E2314H", L"23", 2013},
+    {L"E2316H", L"Dell E2316H", L"23", 2016},
+    {L"E2318H", L"Dell E2318H", L"23", 2018},
+    {L"E2318HN", L"Dell E2318HN", L"23", 2018},
+    {L"E2414H", L"Dell E2414H", L"23.8", 2014},
+    {L"E2416H", L"Dell E2416H", L"23.8", 2016},
+    {L"E2417H", L"Dell E2417H", L"23.8", 2017},
+    {L"E2420H", L"Dell E2420H", L"23.8", 2020},
+    {L"E2421HN", L"Dell E2421HN", L"23.8", 2021},
+    {L"E2423H", L"Dell E2423H", L"23.8", 2023},
+    {L"E2425H", L"Dell E2425H", L"23.8", 2024},
+    {L"E2720H", L"Dell E2720H", L"27", 2020},
+    {L"E2722H", L"Dell E2722H", L"27", 2021},
+    {L"E2723H", L"Dell E2723H", L"27", 2023},
+    {L"E2725H", L"Dell E2725H", L"27", 2024},
+    {L"P1913", L"Dell P1913", L"19", 2012},
+    {L"P1914S", L"Dell P1914S", L"19", 2014},
+    {L"P2012H", L"Dell P2012H", L"20", 2011},
+    {L"P2210", L"Dell P2210", L"22", 2009},
+    {L"P2211H", L"Dell P2211H", L"21.5", 2010},
+    {L"P2212H", L"Dell P2212H", L"21.5", 2011},
+    {L"P2213", L"Dell P2213", L"22", 2012},
+    {L"P2214H", L"Dell P2214H", L"21.5", 2013},
+    {L"P2217H", L"Dell P2217H", L"21.5", 2017},
+    {L"P2219H", L"Dell P2219H", L"21.5", 2018},
+    {L"P2222H", L"Dell P2222H", L"21.5", 2021},
+    {L"P2310H", L"Dell P2310H", L"23", 2009},
+    {L"P2311H", L"Dell P2311H", L"23", 2010},
+    {L"P2312H", L"Dell P2312H", L"23", 2011},
+    {L"P2314H", L"Dell P2314H", L"23", 2013},
+    {L"P2317H", L"Dell P2317H", L"23", 2017},
+    {L"P2319H", L"Dell P2319H", L"23", 2018},
+    {L"P2412H", L"Dell P2412H", L"24", 2011},
+    {L"P2414H", L"Dell P2414H", L"23.8", 2013},
+    {L"P2416D", L"Dell P2416D", L"23.8", 2015},
+    {L"P2417H", L"Dell P2417H", L"23.8", 2017},
+    {L"P2418D", L"Dell P2418D", L"23.8", 2018},
+    {L"P2418HT", L"Dell P2418HT", L"23.8", 2018},
+    {L"P2419H", L"Dell P2419H", L"23.8", 2018},
+    {L"P2419HC", L"Dell P2419HC", L"23.8", 2019},
+    {L"P2421", L"Dell P2421", L"24.1", 2020},
+    {L"P2421D", L"Dell P2421D", L"23.8", 2020},
+    {L"P2422H", L"Dell P2422H", L"23.8", 2021},
+    {L"P2423", L"Dell P2423", L"24.1", 2022},
+    {L"P2423D", L"Dell P2423D", L"23.8", 2022},
+    {L"P2425H", L"Dell P2425H", L"24", 2024},
+    {L"P2715Q", L"Dell P2715Q", L"27", 2015},
+    {L"P2717H", L"Dell P2717H", L"27", 2017},
+    {L"P2719H", L"Dell P2719H", L"27", 2018},
+    {L"P2720D", L"Dell P2720D", L"27", 2020},
+    {L"P2720DC", L"Dell P2720DC", L"27", 2020},
+    {L"P2721Q", L"Dell P2721Q", L"27", 2020},
+    {L"P2722H", L"Dell P2722H", L"27", 2021},
+    {L"P2723D", L"Dell P2723D", L"27", 2022},
+    {L"P2725H", L"Dell P2725H", L"27", 2024},
+    {L"P2815Q", L"Dell P2815Q", L"28", 2015},
+    {L"P3221D", L"Dell P3221D", L"31.5", 2020},
+    {L"S2209W", L"Dell S2209W", L"22", 2009},
+    {L"S2216H", L"Dell S2216H", L"21.5", 2015},
+    {L"S2218H", L"Dell S2218H", L"21.5", 2018},
+    {L"S2240L", L"Dell S2240L", L"21.5", 2012},
+    {L"S2240M", L"Dell S2240M", L"21.5", 2012},
+    {L"S2316H", L"Dell S2316H", L"23", 2015},
+    {L"S2319H", L"Dell S2319H", L"23", 2018},
+    {L"S2340L", L"Dell S2340L", L"23", 2012},
+    {L"S2415H", L"Dell S2415H", L"23.8", 2015},
+    {L"S2417DG", L"Dell S2417DG", L"23.8", 2016},
+    {L"S2419H", L"Dell S2419H", L"23.8", 2019},
+    {L"S2421H", L"Dell S2421H", L"23.8", 2020},
+    {L"S2421HN", L"Dell S2421HN", L"23.8", 2020},
+    {L"S2421HS", L"Dell S2421HS", L"23.8", 2020},
+    {L"S2425H", L"Dell S2425H", L"24", 2024},
+    {L"S2715H", L"Dell S2715H", L"27", 2015},
+    {L"S2719DM", L"Dell S2719DM", L"27", 2019},
+    {L"S2721H", L"Dell S2721H", L"27", 2020},
+    {L"S2721HN", L"Dell S2721HN", L"27", 2020},
+    {L"S2721D", L"Dell S2721D", L"27", 2020},
+    {L"S2722DC", L"Dell S2722DC", L"27", 2021},
+    {L"S2722QC", L"Dell S2722QC", L"27", 2021},
+    {L"S2725H", L"Dell S2725H", L"27", 2024},
+    {L"SE2216H", L"Dell SE2216H", L"21.5", 2016},
+    {L"SE2219H", L"Dell SE2219H", L"21.5", 2019},
+    {L"SE2222H", L"Dell SE2222H", L"21.5", 2021},
+    {L"SE2417HG", L"Dell SE2417HG", L"23.6", 2017},
+    {L"SE2419H", L"Dell SE2419H", L"23.8", 2019},
+    {L"SE2419HR", L"Dell SE2419HR", L"23.8", 2019},
+    {L"SE2422H", L"Dell SE2422H", L"23.8", 2021},
+    {L"SE2719H", L"Dell SE2719H", L"27", 2019},
+    {L"SE2722H", L"Dell SE2722H", L"27", 2021},
+    {L"ST2220L", L"Dell ST2220L", L"21.5", 2011},
+    {L"ST2320L", L"Dell ST2320L", L"23", 2011},
+    {L"SP2309W", L"Dell SP2309W", L"23", 2009},
+    {L"SP2208WFP", L"Dell SP2208WFP", L"22", 2009},
+    {L"U2410", L"Dell U2410", L"24", 2009},
+    {L"U2412M", L"Dell U2412M", L"24", 2011},
+    {L"U2413", L"Dell U2413", L"24", 2012},
+    {L"U2414H", L"Dell U2414H", L"23.8", 2014},
+    {L"U2415", L"Dell U2415", L"24", 2014},
+    {L"U2417H", L"Dell U2417H", L"23.8", 2016},
+    {L"U2419H", L"Dell U2419H", L"23.8", 2018},
+    {L"U2419HC", L"Dell U2419HC", L"23.8", 2018},
+    {L"U2422H", L"Dell U2422H", L"23.8", 2021},
+    {L"U2518D", L"Dell U2518D", L"25", 2017},
+    {L"U2520D", L"Dell U2520D", L"25", 2019},
+    {L"U2711", L"Dell U2711", L"27", 2010},
+    {L"U2713H", L"Dell U2713H", L"27", 2012},
+    {L"U2715H", L"Dell U2715H", L"27", 2014},
+    {L"U2717D", L"Dell U2717D", L"27", 2016},
+    {L"U2718Q", L"Dell U2718Q", L"27", 2017},
+    {L"U2719D", L"Dell U2719D", L"27", 2018},
+    {L"U2720Q", L"Dell U2720Q", L"27", 2020},
+    {L"U2722D", L"Dell U2722D", L"27", 2021},
+    {L"U2723QE", L"Dell U2723QE", L"27", 2022},
+    {L"U3011", L"Dell U3011", L"30", 2009},
+    {L"U3014", L"Dell U3014", L"30", 2013},
+    {L"U3415W", L"Dell U3415W", L"34", 2015},
+    {L"U3417W", L"Dell U3417W", L"34", 2016},
+    {L"U3419W", L"Dell U3419W", L"34", 2019},
+    {L"U3818DW", L"Dell U3818DW", L"37.5", 2017},
+    {L"U4320Q", L"Dell U4320Q", L"42.5", 2020},
+    {L"U4919DW", L"Dell U4919DW", L"49", 2018},
+    {L"UP2414Q", L"Dell UP2414Q", L"23.8", 2014},
+    {L"UP2516D", L"Dell UP2516D", L"25", 2015},
+    {L"UP2716D", L"Dell UP2716D", L"27", 2016},
+    {L"UP3216Q", L"Dell UP3216Q", L"31.5", 2016},
+    {L"C2422HE", L"Dell C2422HE", L"23.8", 2021},
+    {L"C2722DE", L"Dell C2722DE", L"27", 2021},
+    {L"G2422HS", L"Dell G2422HS", L"23.8", 2022},
+    {L"G2722HS", L"Dell G2722HS", L"27", 2022},
+    {L"G3223Q", L"Dell G3223Q", L"32", 2022},
+    {L"AW2518H", L"Dell AW2518H", L"24.5", 2017},
+    {L"AW2521H", L"Dell AW2521H", L"24.5", 2020},
+    {L"AW2720HF", L"Dell AW2720HF", L"27", 2019},
+    {L"AW3418DW", L"Dell AW3418DW", L"34", 2017},
+    {L"AW3423DW", L"Dell AW3423DW", L"34", 2022},
+    {L"E1941S", L"LG E1941S", L"18.5", 2010},
+    {L"E2042C", L"LG E2042C", L"20", 2010},
+    {L"E2211S", L"LG E2211S", L"21.5", 2010},
+    {L"E2242C", L"LG E2242C", L"21.5", 2010},
+    {L"IPS225V", L"LG IPS225V", L"21.5", 2011},
+    {L"IPS226V", L"LG IPS226V", L"21.5", 2011},
+    {L"IPS231P", L"LG IPS231P", L"23", 2010},
+    {L"IPS235P", L"LG IPS235P", L"23", 2010},
+    {L"IPS236V", L"LG IPS236V", L"23", 2011},
+    {L"IPS237L", L"LG IPS237L", L"23", 2012},
+    {L"IPS277L", L"LG IPS277L", L"27", 2012},
+    {L"19EN33S", L"LG 19EN33S", L"19", 2013},
+    {L"20EN33S", L"LG 20EN33S", L"19.5", 2013},
+    {L"20M35A", L"LG 20M35A", L"19.5", 2013},
+    {L"20M37A", L"LG 20M37A", L"19.5", 2014},
+    {L"20MP38A", L"LG 20MP38A", L"19.5", 2014},
+    {L"20MK400H", L"LG 20MK400H", L"19.5", 2017},
+    {L"22EA53V", L"LG 22EA53V", L"21.5", 2012},
+    {L"22EA63V", L"LG 22EA63V", L"21.5", 2013},
+    {L"22EN33S", L"LG 22EN33S", L"21.5", 2013},
+    {L"22M35A", L"LG 22M35A", L"21.5", 2013},
+    {L"22M38A", L"LG 22M38A", L"21.5", 2014},
+    {L"22M47VQ", L"LG 22M47VQ", L"21.5", 2015},
+    {L"22MP48D", L"LG 22MP48D", L"21.5", 2016},
+    {L"22MP58VQ", L"LG 22MP58VQ", L"21.5", 2017},
+    {L"22MK400H", L"LG 22MK400H", L"21.5", 2018},
+    {L"22MP410", L"LG 22MP410", L"21.5", 2019},
+    {L"22BN550Y", L"LG 22BN550Y", L"21.5", 2020},
+    {L"23EA63V", L"LG 23EA63V", L"23", 2013},
+    {L"23MP55HQ", L"LG 23MP55HQ", L"23", 2014},
+    {L"24EA53VQ", L"LG 24EA53VQ", L"23.8", 2013},
+    {L"24M35H", L"LG 24M35H", L"23.6", 2013},
+    {L"24M38H", L"LG 24M38H", L"23.6", 2014},
+    {L"24MP48HQ", L"LG 24MP48HQ", L"23.8", 2015},
+    {L"24MP58VQ", L"LG 24MP58VQ", L"23.8", 2017},
+    {L"24MP59G", L"LG 24MP59G", L"23.8", 2018},
+    {L"24MK430H", L"LG 24MK430H", L"23.8", 2018},
+    {L"24MK600M", L"LG 24MK600M", L"23.8", 2018},
+    {L"24MP400", L"LG 24MP400", L"23.8", 2019},
+    {L"24MP88HV", L"LG 24MP88HV", L"23.8", 2015},
+    {L"24GL600F", L"LG 24GL600F", L"23.6", 2019},
+    {L"24GN600", L"LG 24GN600", L"23.8", 2020},
+    {L"24GN650", L"LG 24GN650", L"23.8", 2020},
+    {L"24QP500", L"LG 24QP500", L"23.8", 2021},
+    {L"25UM58", L"LG 25UM58", L"25", 2016},
+    {L"27EA33V", L"LG 27EA33V", L"27", 2012},
+    {L"27EA63V", L"LG 27EA63V", L"27", 2013},
+    {L"27MP35HQ", L"LG 27MP35HQ", L"27", 2013},
+    {L"27MP48HQ", L"LG 27MP48HQ", L"27", 2015},
+    {L"27MP58VQ", L"LG 27MP58VQ", L"27", 2017},
+    {L"27MP59G", L"LG 27MP59G", L"27", 2018},
+    {L"27MK430H", L"LG 27MK430H", L"27", 2018},
+    {L"27MK600M", L"LG 27MK600M", L"27", 2018},
+    {L"27MP400", L"LG 27MP400", L"27", 2019},
+    {L"27UD58", L"LG 27UD58", L"27", 2016},
+    {L"27UD59", L"LG 27UD59", L"27", 2016},
+    {L"27UK650", L"LG 27UK650", L"27", 2018},
+    {L"27UL500", L"LG 27UL500", L"27", 2019},
+    {L"27UL850", L"LG 27UL850", L"27", 2019},
+    {L"27GL650F", L"LG 27GL650F", L"27", 2019},
+    {L"27GL850", L"LG 27GL850", L"27", 2019},
+    {L"27GN650", L"LG 27GN650", L"27", 2020},
+    {L"27GN800", L"LG 27GN800", L"27", 2020},
+    {L"27GP850", L"LG 27GP850", L"27", 2021},
+    {L"27QN600", L"LG 27QN600", L"27", 2021},
+    {L"29UM57", L"LG 29UM57", L"29", 2015},
+    {L"29UM68", L"LG 29UM68", L"29", 2015},
+    {L"29WK600", L"LG 29WK600", L"29", 2018},
+    {L"32UD59", L"LG 32UD59", L"31.5", 2016},
+    {L"32UN500", L"LG 32UN500", L"31.5", 2020},
+    {L"32GK850", L"LG 32GK850", L"31.5", 2017},
+    {L"34UM58", L"LG 34UM58", L"34", 2014},
+    {L"34UM69G", L"LG 34UM69G", L"34", 2015},
+    {L"34UM88", L"LG 34UM88", L"34", 2014},
+    {L"34WK650", L"LG 34WK650", L"34", 2018},
+    {L"34WN650", L"LG 34WN650", L"34", 2019},
+    {L"34GN850", L"LG 34GN850", L"34", 2020},
+    {L"V173", L"Acer V173", L"17", 2009},
+    {L"V176L", L"Acer V176L", L"17", 2010},
+    {L"V193", L"Acer V193", L"19", 2009},
+    {L"V193HQV", L"Acer V193HQV", L"18.5", 2010},
+    {L"V196HQL", L"Acer V196HQL", L"18.5", 2012},
+    {L"V196L", L"Acer V196L", L"18.5", 2012},
+    {L"V203H", L"Acer V203H", L"20", 2009},
+    {L"V206HQL", L"Acer V206HQL", L"19.5", 2012},
+    {L"V226HQL", L"Acer V226HQL", L"21.5", 2012},
+    {L"V226WL", L"Acer V226WL", L"22", 2011},
+    {L"V226HQV", L"Acer V226HQV", L"21.5", 2012},
+    {L"V227Q", L"Acer V227Q", L"21.5", 2016},
+    {L"V236H", L"Acer V236H", L"23", 2011},
+    {L"V236HL", L"Acer V236HL", L"23", 2011},
+    {L"V246HL", L"Acer V246HL", L"23.6", 2012},
+    {L"V247Y", L"Acer V247Y", L"23.8", 2017},
+    {L"V277", L"Acer V277", L"27", 2017},
+    {L"S220HQL", L"Acer S220HQL", L"21.5", 2012},
+    {L"S230HL", L"Acer S230HL", L"23", 2010},
+    {L"S235HL", L"Acer S235HL", L"23", 2011},
+    {L"S240HL", L"Acer S240HL", L"24", 2011},
+    {L"S241HL", L"Acer S241HL", L"24", 2011},
+    {L"S231HL", L"Acer S231HL", L"23", 2010},
+    {L"H226HQL", L"Acer H226HQL", L"21.5", 2012},
+    {L"H236HL", L"Acer H236HL", L"23", 2011},
+    {L"G226HQL", L"Acer G226HQL", L"21.5", 2012},
+    {L"G236HL", L"Acer G236HL", L"23", 2011},
+    {L"G246HL", L"Acer G246HL", L"23.6", 2012},
+    {L"G206HQL", L"Acer G206HQL", L"19.5", 2012},
+    {L"KA220HQ", L"Acer KA220HQ", L"21.5", 2017},
+    {L"KA240H", L"Acer KA240H", L"23.6", 2017},
+    {L"KA241Y", L"Acer KA241Y", L"23.8", 2019},
+    {L"KA242Y", L"Acer KA242Y", L"23.8", 2019},
+    {L"KA272", L"Acer KA272", L"27", 2019},
+    {L"K222HQL", L"Acer K222HQL", L"21.5", 2016},
+    {L"K242HL", L"Acer K242HL", L"23.6", 2016},
+    {L"SB220Q", L"Acer SB220Q", L"21.5", 2018},
+    {L"SB241Y", L"Acer SB241Y", L"23.8", 2019},
+    {L"SB271", L"Acer SB271", L"27", 2019},
+    {L"EK220Q", L"Acer EK220Q", L"21.5", 2019},
+    {L"EK240Y", L"Acer EK240Y", L"23.8", 2019},
+    {L"EK241Y", L"Acer EK241Y", L"23.8", 2019},
+    {L"EK271", L"Acer EK271", L"27", 2019},
+    {L"R240HY", L"Acer R240HY", L"23.8", 2016},
+    {L"R271", L"Acer R271", L"27", 2016},
+    {L"RT240Y", L"Acer RT240Y", L"23.8", 2019},
+    {L"CB241H", L"Acer CB241H", L"23.8", 2018},
+    {L"CB271H", L"Acer CB271H", L"27", 2018},
+    {L"VG240Y", L"Acer VG240Y", L"23.8", 2019},
+    {L"VG270", L"Acer VG270", L"27", 2019},
+    {L"XF240Q", L"Acer XF240Q", L"23.6", 2018},
+    {L"XV272U", L"Acer XV272U", L"27", 2019},
+    {L"KG241Q", L"Acer KG241Q", L"23.6", 2019},
+    {L"KG271", L"Acer KG271", L"27", 2019},
+    {L"ED242QR", L"Acer ED242QR", L"23.6", 2017},
+    {L"ET221Q", L"Acer ET221Q", L"21.5", 2017},
+    {L"B226WL", L"Acer B226WL", L"22", 2009},
+    {L"B246HL", L"Acer B246HL", L"24", 2011},
+    {L"X193HQ", L"Acer X193HQ", L"18.5", 2009},
+    {L"X203H", L"Acer X203H", L"20", 2009},
+    {L"P244W", L"Acer P244W", L"24", 2009},
+    {L"VS197", L"ASUS VS197", L"18.5", 2011},
+    {L"VS207", L"ASUS VS207", L"19.5", 2012},
+    {L"VS228", L"ASUS VS228", L"21.5", 2012},
+    {L"VS229", L"ASUS VS229", L"21.5", 2016},
+    {L"VS238", L"ASUS VS238", L"23", 2012},
+    {L"VS239", L"ASUS VS239", L"23", 2012},
+    {L"VS247", L"ASUS VS247", L"23.6", 2013},
+    {L"VS248", L"ASUS VS248", L"24", 2012},
+    {L"VS278", L"ASUS VS278", L"27", 2013},
+    {L"VW193", L"ASUS VW193", L"19", 2009},
+    {L"VW198", L"ASUS VW198", L"19", 2010},
+    {L"VW199", L"ASUS VW199", L"19", 2010},
+    {L"VW220", L"ASUS VW220", L"22", 2009},
+    {L"VW224", L"ASUS VW224", L"22", 2009},
+    {L"VW246", L"ASUS VW246", L"24", 2010},
+    {L"VW247", L"ASUS VW247", L"23.6", 2011},
+    {L"VX228H", L"ASUS VX228H", L"21.5", 2013},
+    {L"VX229H", L"ASUS VX229H", L"21.5", 2017},
+    {L"VX238H", L"ASUS VX238H", L"23", 2013},
+    {L"VX239H", L"ASUS VX239H", L"23", 2013},
+    {L"VX24AH", L"ASUS VX24AH", L"24", 2013},
+    {L"VX248H", L"ASUS VX248H", L"24", 2013},
+    {L"VX278H", L"ASUS VX278H", L"27", 2013},
+    {L"VX279H", L"ASUS VX279H", L"27", 2017},
+    {L"VP228", L"ASUS VP228", L"21.5", 2016},
+    {L"VP229", L"ASUS VP229", L"21.5", 2017},
+    {L"VP238", L"ASUS VP238", L"23", 2016},
+    {L"VP239", L"ASUS VP239", L"23", 2016},
+    {L"VP247", L"ASUS VP247", L"23.6", 2016},
+    {L"VP248", L"ASUS VP248", L"24", 2016},
+    {L"VP249", L"ASUS VP249", L"23.8", 2018},
+    {L"VP278", L"ASUS VP278", L"27", 2016},
+    {L"VP279", L"ASUS VP279", L"27", 2017},
+    {L"VA229", L"ASUS VA229", L"21.5", 2018},
+    {L"VA24", L"ASUS VA24", L"23.8", 2018},
+    {L"VA24DQ", L"ASUS VA24DQ", L"23.8", 2018},
+    {L"VA27", L"ASUS VA27", L"27", 2018},
+    {L"VA27DQ", L"ASUS VA27DQ", L"27", 2018},
+    {L"VG245H", L"ASUS VG245H", L"24", 2016},
+    {L"VG248QE", L"ASUS VG248QE", L"24", 2012},
+    {L"VG249Q", L"ASUS VG249Q", L"23.8", 2018},
+    {L"VG258QM", L"ASUS VG258QM", L"24.5", 2019},
+    {L"VG259Q", L"ASUS VG259Q", L"24.5", 2019},
+    {L"VG27AQ", L"ASUS VG27AQ", L"27", 2019},
+    {L"VG278Q", L"ASUS VG278Q", L"27", 2016},
+    {L"VG279Q", L"ASUS VG279Q", L"27", 2018},
+    {L"VG328H1B", L"ASUS VG328H1B", L"31.5", 2018},
+    {L"VZ229HE", L"ASUS VZ229HE", L"21.5", 2016},
+    {L"VZ239HE", L"ASUS VZ239HE", L"23", 2016},
+    {L"VZ249HE", L"ASUS VZ249HE", L"23.8", 2018},
+    {L"VZ279HE", L"ASUS VZ279HE", L"27", 2018},
+    {L"PA238Q", L"ASUS PA238Q", L"23", 2011},
+    {L"PA248Q", L"ASUS PA248Q", L"24.1", 2011},
+    {L"PA24A", L"ASUS PA24A", L"24", 2013},
+    {L"PB238Q", L"ASUS PB238Q", L"23", 2012},
+    {L"PB278Q", L"ASUS PB278Q", L"27", 2012},
+    {L"PB287Q", L"ASUS PB287Q", L"28", 2013},
+    {L"PA279Q", L"ASUS PA279Q", L"27", 2013},
+    {L"PA329Q", L"ASUS PA329Q", L"32", 2016},
+    {L"PA247CV", L"ASUS PA247CV", L"23.8", 2020},
+    {L"PA278CV", L"ASUS PA278CV", L"27", 2019},
+    {L"PA279CV", L"ASUS PA279CV", L"27", 2019},
+    {L"ML228H", L"ASUS ML228H", L"21.5", 2013},
+    {L"ML238H", L"ASUS ML238H", L"23", 2013},
+    {L"MX259H", L"ASUS MX259H", L"25", 2015},
+    {L"MX279H", L"ASUS MX279H", L"27", 2015},
+    {L"MG279Q", L"ASUS MG279Q", L"27", 2015},
+    {L"MG28UQ", L"ASUS MG28UQ", L"28", 2015},
+    {L"BE229QLB", L"ASUS BE229QLB", L"21.5", 2017},
+    {L"BE239QLB", L"ASUS BE239QLB", L"23", 2017},
+    {L"BE24DQLB", L"ASUS BE24DQLB", L"23.8", 2017},
+    {L"BE27AQLB", L"ASUS BE27AQLB", L"27", 2017},
+    {L"G2220HD", L"BenQ G2220HD", L"21.5", 2010},
+    {L"G2222HDL", L"BenQ G2222HDL", L"21.5", 2011},
+    {L"G2420HD", L"BenQ G2420HD", L"24", 2010},
+    {L"GL2023A", L"BenQ GL2023A", L"19.5", 2012},
+    {L"GL2250", L"BenQ GL2250", L"21.5", 2012},
+    {L"GL2450", L"BenQ GL2450", L"24", 2012},
+    {L"GL2450HM", L"BenQ GL2450HM", L"24", 2012},
+    {L"GL2460", L"BenQ GL2460", L"24", 2013},
+    {L"GL2480", L"BenQ GL2480", L"24", 2015},
+    {L"GL2760H", L"BenQ GL2760H", L"27", 2013},
+    {L"GW2255", L"BenQ GW2255", L"21.5", 2014},
+    {L"GW2265", L"BenQ GW2265", L"21.5", 2015},
+    {L"GW2270", L"BenQ GW2270", L"21.5", 2016},
+    {L"GW2280", L"BenQ GW2280", L"21.5", 2017},
+    {L"GW2283", L"BenQ GW2283", L"21.5", 2018},
+    {L"GW2406Z", L"BenQ GW2406Z", L"23.8", 2018},
+    {L"GW2480", L"BenQ GW2480", L"23.8", 2019},
+    {L"GW2480L", L"BenQ GW2480L", L"23.8", 2019},
+    {L"GW2780", L"BenQ GW2780", L"27", 2019},
+    {L"GW2780T", L"BenQ GW2780T", L"27", 2019},
+    {L"BL2420PT", L"BenQ BL2420PT", L"23.8", 2016},
+    {L"BL2480", L"BenQ BL2480", L"23.8", 2018},
+    {L"BL2780", L"BenQ BL2780", L"27", 2018},
+    {L"EW2440L", L"BenQ EW2440L", L"24", 2014},
+    {L"EW2775ZH", L"BenQ EW2775ZH", L"27", 2015},
+    {L"EW277HDR", L"BenQ EW277HDR", L"27", 2018},
+    {L"EX2510", L"BenQ EX2510", L"24.5", 2018},
+    {L"EX2780Q", L"BenQ EX2780Q", L"27", 2019},
+    {L"PD2500Q", L"BenQ PD2500Q", L"25", 2017},
+    {L"PD2700Q", L"BenQ PD2700Q", L"27", 2017},
+    {L"SW271", L"BenQ SW271", L"27", 2017},
+    {L"SW2700PT", L"BenQ SW2700PT", L"27", 2014},
+    {L"XL2411", L"BenQ XL2411", L"24", 2012},
+    {L"XL2411Z", L"BenQ XL2411Z", L"24", 2014},
+    {L"XL2420T", L"BenQ XL2420T", L"24", 2012},
+    {L"XL2540", L"BenQ XL2540", L"24.5", 2015},
+    {L"XL2746S", L"BenQ XL2746S", L"27", 2017},
+    {L"RL2455HM", L"BenQ RL2455HM", L"24", 2012},
+    {L"E2200HD", L"BenQ E2200HD", L"21.5", 2009},
+    {L"E2220HD", L"BenQ E2220HD", L"21.5", 2010},
+    {L"E2420HD", L"BenQ E2420HD", L"24", 2010},
+    {L"T2200HD", L"BenQ T2200HD", L"21.5", 2010},
+    {L"V2220H", L"BenQ V2220H", L"21.5", 2010},
+    {L"V2420", L"BenQ V2420", L"24", 2011},
+    {L"V2720", L"BenQ V2720", L"27", 2012},
+    {L"VW2255H", L"BenQ VW2255H", L"21.5", 2011},
+    {L"VZ2350HM", L"BenQ VZ2350HM", L"23", 2013},
+    {L"E970SWN", L"AOC E970SWN", L"18.5", 2011},
+    {L"E2070SWN", L"AOC E2070SWN", L"19.5", 2012},
+    {L"E2270SWN", L"AOC E2270SWN", L"21.5", 2012},
+    {L"E2250SWDA", L"AOC E2250SWDA", L"21.5", 2011},
+    {L"E2260SWDA", L"AOC E2260SWDA", L"21.5", 2012},
+    {L"E2460SD", L"AOC E2460SD", L"24", 2011},
+    {L"E2470SWHE", L"AOC E2470SWHE", L"23.6", 2012},
+    {L"I2269VW", L"AOC I2269VW", L"21.5", 2013},
+    {L"I2369V", L"AOC I2369V", L"23", 2013},
+    {L"I2270PWHU", L"AOC I2270PWHU", L"21.5", 2013},
+    {L"I2476VWM", L"AOC I2476VWM", L"23.8", 2014},
+    {L"I2490VXH", L"AOC I2490VXH", L"23.8", 2016},
+    {L"I2481FXH", L"AOC I2481FXH", L"23.8", 2017},
+    {L"I2781FH", L"AOC I2781FH", L"27", 2017},
+    {L"20E1H", L"AOC 20E1H", L"19.5", 2019},
+    {L"20E1Q", L"AOC 20E1Q", L"19.5", 2019},
+    {L"22B1H", L"AOC 22B1H", L"21.5", 2017},
+    {L"22B1HS", L"AOC 22B1HS", L"21.5", 2017},
+    {L"22B2H", L"AOC 22B2H", L"21.5", 2018},
+    {L"22B2HN", L"AOC 22B2HN", L"21.5", 2019},
+    {L"22E1Q", L"AOC 22E1Q", L"21.5", 2019},
+    {L"22V2Q", L"AOC 22V2Q", L"21.5", 2020},
+    {L"24B1H", L"AOC 24B1H", L"23.6", 2017},
+    {L"24B1XH", L"AOC 24B1XH", L"23.8", 2018},
+    {L"24B2XH", L"AOC 24B2XH", L"23.8", 2019},
+    {L"24B2XD", L"AOC 24B2XD", L"23.8", 2019},
+    {L"24E1Q", L"AOC 24E1Q", L"23.8", 2019},
+    {L"24G1", L"AOC 24G1", L"23.8", 2018},
+    {L"24G2", L"AOC 24G2", L"23.8", 2019},
+    {L"24G2U", L"AOC 24G2U", L"23.8", 2019},
+    {L"24P1", L"AOC 24P1", L"23.8", 2018},
+    {L"24P2Q", L"AOC 24P2Q", L"23.8", 2020},
+    {L"24V2Q", L"AOC 24V2Q", L"23.8", 2020},
+    {L"27B1H", L"AOC 27B1H", L"27", 2017},
+    {L"27B2H", L"AOC 27B2H", L"27", 2019},
+    {L"27E1H", L"AOC 27E1H", L"27", 2019},
+    {L"27G2", L"AOC 27G2", L"27", 2019},
+    {L"27G2U", L"AOC 27G2U", L"27", 2019},
+    {L"27P1", L"AOC 27P1", L"27", 2018},
+    {L"27V2Q", L"AOC 27V2Q", L"27", 2020},
+    {L"Q27G2U", L"AOC Q27G2U", L"27", 2019},
+    {L"Q27P1", L"AOC Q27P1", L"27", 2018},
+    {L"Q32G3", L"AOC Q32G3", L"31.5", 2021},
+    {L"U27B2", L"AOC U27B2", L"27", 2020},
+    {L"U28P2", L"AOC U28P2", L"28", 2020},
+    {L"AG241QX", L"AOC AG241QX", L"23.8", 2016},
+    {L"AG271QX", L"AOC AG271QX", L"27", 2016},
+    {L"C24G1", L"AOC C24G1", L"23.6", 2018},
+    {L"C27G1", L"AOC C27G1", L"27", 2018},
+    {L"C27G2", L"AOC C27G2", L"27", 2019},
+    {L"CQ27G2", L"AOC CQ27G2", L"27", 2019},
+    {L"193V5L", L"Philips 193V5L", L"18.5", 2012},
+    {L"196V3L", L"Philips 196V3L", L"18.5", 2012},
+    {L"197E3L", L"Philips 197E3L", L"18.5", 2012},
+    {L"203V5L", L"Philips 203V5L", L"19.5", 2012},
+    {L"206V6QSB6", L"Philips 206V6QSB6", L"19.5", 2015},
+    {L"223V5L", L"Philips 223V5L", L"21.5", 2012},
+    {L"223V5LHSB", L"Philips 223V5LHSB", L"21.5", 2012},
+    {L"223V7QHSB", L"Philips 223V7QHSB", L"21.5", 2015},
+    {L"221V8", L"Philips 221V8", L"21.5", 2017},
+    {L"221V8L", L"Philips 221V8L", L"21.5", 2017},
+    {L"222V8", L"Philips 222V8", L"21.5", 2017},
+    {L"226V4L", L"Philips 226V4L", L"21.5", 2013},
+    {L"227E6QSD", L"Philips 227E6QSD", L"21.5", 2015},
+    {L"227E7QDSB", L"Philips 227E7QDSB", L"21.5", 2016},
+    {L"241B7Q", L"Philips 241B7Q", L"23.8", 2016},
+    {L"241E1D", L"Philips 241E1D", L"23.8", 2016},
+    {L"241V8", L"Philips 241V8", L"23.8", 2017},
+    {L"241V8L", L"Philips 241V8L", L"23.8", 2017},
+    {L"242V8A", L"Philips 242V8A", L"23.8", 2018},
+    {L"243V5Q", L"Philips 243V5Q", L"23.6", 2013},
+    {L"243V7QDAB", L"Philips 243V7QDAB", L"23.8", 2015},
+    {L"243V7QJAB", L"Philips 243V7QJAB", L"23.8", 2016},
+    {L"246E7", L"Philips 246E7", L"23.8", 2016},
+    {L"246E9", L"Philips 246E9", L"23.8", 2018},
+    {L"247E6", L"Philips 247E6", L"23.6", 2015},
+    {L"273V5L", L"Philips 273V5L", L"27", 2013},
+    {L"273V7QDAB", L"Philips 273V7QDAB", L"27", 2015},
+    {L"275V8LA", L"Philips 275V8LA", L"27", 2018},
+    {L"276E7", L"Philips 276E7", L"27", 2016},
+    {L"276E8", L"Philips 276E8", L"27", 2018},
+    {L"278E1A", L"Philips 278E1A", L"27", 2019},
+    {L"271V8", L"Philips 271V8", L"27", 2017},
+    {L"272V8A", L"Philips 272V8A", L"27", 2018},
+    {L"272B7", L"Philips 272B7", L"27", 2016},
+    {L"241B1", L"Philips 241B1", L"23.8", 2018},
+    {L"242B1", L"Philips 242B1", L"23.8", 2019},
+    {L"243B1", L"Philips 243B1", L"23.8", 2019},
+    {L"272B1", L"Philips 272B1", L"27", 2018},
+    {L"242E1GSJ", L"Philips 242E1GSJ", L"23.6", 2018},
+    {L"272E1GAJ", L"Philips 272E1GAJ", L"27", 2018},
+    {L"LE1851W", L"HP LE1851W", L"18.5", 2009},
+    {L"LA2205WG", L"HP LA2205WG", L"22", 2009},
+    {L"V194", L"HP V194", L"18.5", 2013},
+    {L"V196", L"HP V196", L"18.5", 2012},
+    {L"V214A", L"HP V214A", L"20.7", 2015},
+    {L"V221", L"HP V221", L"21.5", 2018},
+    {L"V22", L"HP V22", L"21.5", 2020},
+    {L"V24I", L"HP V24I", L"23.8", 2020},
+    {L"V27I", L"HP V27I", L"27", 2020},
+    {L"V241IB", L"HP V241IB", L"23.8", 2021},
+    {L"E201", L"HP E201", L"20", 2014},
+    {L"E221", L"HP E221", L"21.5", 2013},
+    {L"E223", L"HP E223", L"21.5", 2016},
+    {L"E231", L"HP E231", L"23", 2012},
+    {L"E233", L"HP E233", L"23", 2012},
+    {L"E241I", L"HP E241I", L"24", 2013},
+    {L"E243", L"HP E243", L"23.8", 2016},
+    {L"E243I", L"HP E243I", L"23.8", 2016},
+    {L"E271I", L"HP E271I", L"27", 2013},
+    {L"E273", L"HP E273", L"27", 2016},
+    {L"E24", L"HP E24", L"23.8", 2019},
+    {L"E24 G4", L"HP E24 G4", L"23.8", 2020},
+    {L"E27 G4", L"HP E27 G4", L"27", 2020},
+    {L"P201", L"HP P201", L"20", 2010},
+    {L"P202", L"HP P202", L"20", 2011},
+    {L"P221", L"HP P221", L"21.5", 2012},
+    {L"P222VA", L"HP P222VA", L"21.5", 2016},
+    {L"P224", L"HP P224", L"21.5", 2017},
+    {L"P232", L"HP P232", L"23", 2017},
+    {L"P22 G4", L"HP P22 G4", L"21.5", 2020},
+    {L"P24 G4", L"HP P24 G4", L"23.8", 2020},
+    {L"P27 G4", L"HP P27 G4", L"27", 2020},
+    {L"M22F", L"HP M22F", L"21.5", 2019},
+    {L"M24F", L"HP M24F", L"23.8", 2019},
+    {L"M27F", L"HP M27F", L"27", 2019},
+    {L"22F", L"HP 22F", L"21.5", 2018},
+    {L"24F", L"HP 24F", L"23.8", 2018},
+    {L"27F", L"HP 27F", L"27", 2018},
+    {L"24MH", L"HP 24MH", L"23.8", 2018},
+    {L"27Q", L"HP 27Q", L"27", 2018},
+    {L"T2054P", L"Lenovo T2054P", L"19.5", 2012},
+    {L"T2224D", L"Lenovo T2224D", L"21.5", 2014},
+    {L"T2254P", L"Lenovo T2254P", L"22", 2012},
+    {L"T2324", L"Lenovo T2324", L"23", 2013},
+    {L"T2424P", L"Lenovo T2424P", L"24", 2014},
+    {L"T2424PA", L"Lenovo T2424PA", L"24", 2014},
+    {L"T22I-10", L"Lenovo T22I-10", L"21.5", 2017},
+    {L"T24I-10", L"Lenovo T24I-10", L"23.8", 2017},
+    {L"T24I-20", L"Lenovo T24I-20", L"23.8", 2019},
+    {L"T27I-10", L"Lenovo T27I-10", L"27", 2017},
+    {L"E2054", L"Lenovo E2054", L"19.5", 2012},
+    {L"E22-20", L"Lenovo E22-20", L"21.5", 2019},
+    {L"E24-10", L"Lenovo E24-10", L"23.8", 2018},
+    {L"E24-20", L"Lenovo E24-20", L"23.8", 2019},
+    {L"E24-28", L"Lenovo E24-28", L"23.8", 2020},
+    {L"L22E-20", L"Lenovo L22E-20", L"21.5", 2019},
+    {L"L24E-20", L"Lenovo L24E-20", L"23.8", 2019},
+    {L"L24I-30", L"Lenovo L24I-30", L"23.8", 2020},
+    {L"L27I-30", L"Lenovo L27I-30", L"27", 2020},
+    {L"D19-10", L"Lenovo D19-10", L"18.5", 2018},
+    {L"D22-10", L"Lenovo D22-10", L"21.5", 2018},
+    {L"P24Q-10", L"Lenovo P24Q-10", L"23.8", 2018},
+    {L"P27H-10", L"Lenovo P27H-10", L"27", 2018},
+    {L"P27U-20", L"Lenovo P27U-20", L"27", 2019},
+    {L"S24E-20", L"Lenovo S24E-20", L"23.8", 2019},
+    {L"T32P-20", L"Lenovo T32P-20", L"31.5", 2019},
+    {L"VA1912", L"ViewSonic VA1912", L"19", 2010},
+    {L"VA1938", L"ViewSonic VA1938", L"19", 2010},
+    {L"VA2046", L"ViewSonic VA2046", L"20", 2011},
+    {L"VA2246M-LED", L"ViewSonic VA2246M-LED", L"21.5", 2011},
+    {L"VA2259-SMH", L"ViewSonic VA2259-SMH", L"21.5", 2016},
+    {L"VA2265", L"ViewSonic VA2265", L"21.5", 2013},
+    {L"VA2349", L"ViewSonic VA2349", L"23", 2012},
+    {L"VA2407H", L"ViewSonic VA2407H", L"23.6", 2013},
+    {L"VA2418-SH", L"ViewSonic VA2418-SH", L"23.8", 2018},
+    {L"VA2447-MH", L"ViewSonic VA2447-MH", L"23.8", 2018},
+    {L"VA2452-SH", L"ViewSonic VA2452-SH", L"23.8", 2019},
+    {L"VA2456-MHD", L"ViewSonic VA2456-MHD", L"23.8", 2019},
+    {L"VA2459-SMH", L"ViewSonic VA2459-SMH", L"23.8", 2019},
+    {L"VA2719-2K-SMHD", L"ViewSonic VA2719-2K-SMHD", L"27", 2019},
+    {L"VA2719-SH", L"ViewSonic VA2719-SH", L"27", 2019},
+    {L"VA2759-SMH", L"ViewSonic VA2759-SMH", L"27", 2018},
+    {L"VX2252MH", L"ViewSonic VX2252MH", L"21.5", 2012},
+    {L"VX2276-SMHD", L"ViewSonic VX2276-SMHD", L"21.5", 2014},
+    {L"VX2457-MHD", L"ViewSonic VX2457-MHD", L"23.6", 2016},
+    {L"VX2458-MHD", L"ViewSonic VX2458-MHD", L"23.6", 2017},
+    {L"VX2476-SMHD", L"ViewSonic VX2476-SMHD", L"23.8", 2017},
+    {L"VX2485-MHU", L"ViewSonic VX2485-MHU", L"23.8", 2018},
+    {L"VX2718-PC-MHD", L"ViewSonic VX2718-PC-MHD", L"27", 2017},
+    {L"VX2758-2KP-MHD", L"ViewSonic VX2758-2KP-MHD", L"27", 2018},
+    {L"VP2468", L"ViewSonic VP2468", L"23.8", 2016},
+    {L"VP2768", L"ViewSonic VP2768", L"27", 2016},
+    {L"VG2438SM", L"ViewSonic VG2438SM", L"23.6", 2017},
+    {L"VG2448", L"ViewSonic VG2448", L"24", 2017},
+    {L"VG2455", L"ViewSonic VG2455", L"23.8", 2018},
+    {L"VG2748", L"ViewSonic VG2748", L"27", 2017},
+    {L"XG2402", L"ViewSonic XG2402", L"24", 2018},
+    {L"XG2405", L"ViewSonic XG2405", L"24", 2019},
+    {L"XG2431", L"ViewSonic XG2431", L"24", 2020},
+    {L"XG2705", L"ViewSonic XG2705", L"27", 2019},
+    {L"G241", L"MSI G241", L"23.8", 2018},
+    {L"G24C", L"MSI G24C", L"23.6", 2018},
+    {L"G27C", L"MSI G27C", L"27", 2018},
+    {L"G271", L"MSI G271", L"27", 2019},
+    {L"G2412", L"MSI G2412", L"23.8", 2020},
+    {L"MAG241C", L"MSI MAG241C", L"23.6", 2018},
+    {L"MAG271C", L"MSI MAG271C", L"27", 2018},
+    {L"MAG274QRF", L"MSI MAG274QRF", L"27", 2019},
+    {L"MP221", L"MSI MP221", L"21.5", 2019},
+    {L"MP241", L"MSI MP241", L"23.8", 2019},
+    {L"MP271", L"MSI MP271", L"27", 2019},
+    {L"MP242", L"MSI MP242", L"23.8", 2020},
+    {L"PRO MP221", L"MSI PRO MP221", L"21.5", 2019},
+    {L"G24F", L"Gigabyte G24F", L"23.8", 2020},
+    {L"G27F", L"Gigabyte G27F", L"27", 2019},
+    {L"G27Q", L"Gigabyte G27Q", L"27", 2020},
+    {L"M27Q", L"Gigabyte M27Q", L"27", 2020},
+    {L"M32Q", L"Gigabyte M32Q", L"31.5", 2021},
+    {L"E1980SD", L"iiyama E1980SD", L"19", 2009},
+    {L"E2280HS", L"iiyama E2280HS", L"21.5", 2011},
+    {L"X2283HSD", L"iiyama X2283HSD", L"21.5", 2012},
+    {L"XU2292HS", L"iiyama XU2292HS", L"21.5", 2014},
+    {L"XU2390HS", L"iiyama XU2390HS", L"23", 2013},
+    {L"XUB2492HSU", L"iiyama XUB2492HSU", L"23.8", 2017},
+    {L"XUB2792HSU", L"iiyama XUB2792HSU", L"27", 2018},
+    {L"XUB2797HSU", L"iiyama XUB2797HSU", L"27", 2019},
+    {L"B2483HS", L"iiyama B2483HS", L"24", 2014},
+    {L"B2791HSU", L"iiyama B2791HSU", L"27", 2015},
+    {L"B2481HS", L"iiyama B2481HS", L"24", 2015},
+    {L"T2234MC", L"iiyama T2234MC", L"21.5", 2012},
+    {L"GB2488HSU", L"iiyama GB2488HSU", L"24", 2017},
+    {L"GB2730QSU", L"iiyama GB2730QSU", L"27", 2016},
+    {L"GB2530HSU", L"iiyama GB2530HSU", L"24.5", 2017},
+    {L"EV2316W", L"Eizo EV2316W", L"23", 2011},
+    {L"EV2336W", L"Eizo EV2336W", L"23", 2012},
+    {L"EV2455", L"Eizo EV2455", L"24.1", 2016},
+    {L"EV2456", L"Eizo EV2456", L"24.1", 2017},
+    {L"EV2760", L"Eizo EV2760", L"27", 2016},
+    {L"S2243W", L"Eizo S2243W", L"22", 2009},
+    {L"S2231W", L"Eizo S2231W", L"22", 2009},
+    {L"S2433W", L"Eizo S2433W", L"24", 2009},
+    {L"S2411W", L"Eizo S2411W", L"24", 2009},
+    {L"B22W-7", L"Fujitsu B22W-7", L"22", 2012},
+    {L"B22-8 TS PRO", L"Fujitsu B22-8 TS PRO", L"21.5", 2016},
+    {L"B24-8 TS PRO", L"Fujitsu B24-8 TS PRO", L"23.8", 2016},
+    {L"E22-8 TS PRO", L"Fujitsu E22-8 TS PRO", L"21.5", 2016},
+    {L"E24-8 TS PRO", L"Fujitsu E24-8 TS PRO", L"23.8", 2016},
+    {L"P24W-6", L"Fujitsu P24W-6", L"24", 2009},
+    {L"EA223WM", L"NEC EA223WM", L"22", 2010},
+    {L"EA224WMI", L"NEC EA224WMI", L"22", 2012},
+    {L"EA234WMI", L"NEC EA234WMI", L"23", 2012},
+    {L"EA244WMI", L"NEC EA244WMI", L"24", 2012},
+    {L"EA275WMI", L"NEC EA275WMI", L"27", 2013},
+    {L"E243WMI", L"NEC E243WMI", L"24", 2013},
+    {L"A1316", L"Apple A1316", L"27", 2009},
+    {L"A1407", L"Apple A1407", L"27", 2011},
+    {L"A2525", L"Apple A2525", L"27", 2022},
+    {L"A2090", L"Apple A2090", L"32", 2019},
+    {L"MateView", L"Huawei MateView", L"28.2", 2021},
+    {L"MateView GT", L"Huawei MateView GT", L"34", 2021},
+    {L"AD80HW", L"Huawei AD80HW", L"23.8", 2020},
+};
+struct MonInfo { S name, diag; };
+map<S, MonInfo> gMonMap;
+vector<pair<S, MonInfo>> gMonList;                 // по убыванию длины ключа
+
+bool monDbExec(const char* sql) {
+    char* err = nullptr;
+    int rc = sqlite3_exec(gmdb, sql, 0, 0, &err);
+    if (err) sqlite3_free(err);
+    return rc == SQLITE_OK;
+}
+void reloadMonitorCache() {
+    gMonMap.clear();
+    gMonList.clear();
+    if (!gmdb) return;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(gmdb, "SELECT code_norm, name, diag FROM monitor_models ORDER BY length(code_norm) DESC", -1, &st, nullptr) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const wchar_t* k = (const wchar_t*)sqlite3_column_text16(st, 0);
+            const wchar_t* n = (const wchar_t*)sqlite3_column_text16(st, 1);
+            const wchar_t* d = (const wchar_t*)sqlite3_column_text16(st, 2);
+            if (k && n && *k && *n) {
+                MonInfo mi{n, d ? d : L""};
+                gMonMap[k] = mi;
+                gMonList.emplace_back(k, mi);
+            }
+        }
+        sqlite3_finalize(st);
+    }
+}
+void importMonitorSeedIfPresent() {                // monitors_seed.csv: код[|код2];название;диагональ;год
+    error_code ec;
+    if (!gmdb || !fs::exists(MONSEED, ec)) return;
+    wistringstream ss(decode(readFile(MONSEED)));
+    S line;
+    monDbExec("BEGIN IMMEDIATE");
+    monDbExec("DELETE FROM monitor_models WHERE source='seed'");
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(gmdb, "INSERT OR REPLACE INTO monitor_models(code_norm, code, name, diag, year, source) VALUES(?1,?2,?3,?4,?5,'seed')", -1, &st, nullptr) == SQLITE_OK) {
+        while (getline(ss, line)) {
+            line = trim(line);
+            if (line.empty() || line[0] == L'#') continue;
+            wchar_t delim = line.find(L';') != S::npos ? L';' : (line.find(L'\t') != S::npos ? L'\t' : L',');
+            vector<S> cols;
+            size_t a = 0;
+            while (true) {
+                size_t b = line.find(delim, a);
+                cols.push_back(trim(line.substr(a, b == S::npos ? S::npos : b - a)));
+                if (b == S::npos) break;
+                a = b + 1;
+            }
+            if (cols.size() < 2) continue;
+            S l0 = lower(cols[0]);
+            if (l0 == L"code" || l0 == L"model" || l0 == L"модель" || l0 == L"код") continue;     // строка заголовков
+            S diag = cols.size() >= 3 ? cols[2] : L"";
+            int yr = cols.size() >= 4 ? _wtoi(cols[3].c_str()) : 2009;
+            wistringstream cs(cols[0]);
+            S code;
+            while (getline(cs, code, L'|')) {
+                S kn = normKey(code);
+                if (kn.empty() || cols[1].empty()) continue;
+                sqlite3_bind_text16(st, 1, kn.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text16(st, 2, trim(code).c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text16(st, 3, cols[1].c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_text16(st, 4, diag.c_str(), -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(st, 5, yr);
+                sqlite3_step(st);
+                sqlite3_reset(st);
+            }
+        }
+        sqlite3_finalize(st);
+    }
+    monDbExec("COMMIT");
+}
+bool openMonitorDb() {
+    if (sqlite3_open16(MONDBFILE, &gmdb) != SQLITE_OK) return false;
+    sqlite3_busy_timeout(gmdb, 3000);
+    if (!monDbExec("CREATE TABLE IF NOT EXISTS monitor_models ("
+                   "code_norm TEXT PRIMARY KEY, "
+                   "code TEXT NOT NULL DEFAULT '', "
+                   "name TEXT NOT NULL DEFAULT '', "
+                   "diag TEXT NOT NULL DEFAULT '', "
+                   "year INTEGER NOT NULL DEFAULT 2009, "
+                   "source TEXT NOT NULL DEFAULT 'builtin')")) return false;
+    int ver = 0;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(gmdb, "PRAGMA user_version", -1, &st, nullptr) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) ver = sqlite3_column_int(st, 0);
+        sqlite3_finalize(st);
+    }
+    if (ver < MON_DATA_VERSION) {                  // первый запуск или новая версия встроенного списка
+        monDbExec("BEGIN IMMEDIATE");
+        bool ok = monDbExec("DELETE FROM monitor_models WHERE source='builtin'");
+        sqlite3_stmt* ins = nullptr;
+        if (ok && sqlite3_prepare_v2(gmdb, "INSERT OR IGNORE INTO monitor_models(code_norm, code, name, diag, year, source) VALUES(?1,?2,?3,?4,?5,'builtin')", -1, &ins, nullptr) == SQLITE_OK) {
+            for (const auto& e : kBuiltinMonitors) {
+                wistringstream cs(e.codes);
+                S code;
+                while (getline(cs, code, L'|')) {
+                    S kn = normKey(code);
+                    if (kn.empty()) continue;
+                    sqlite3_bind_text16(ins, 1, kn.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text16(ins, 2, code.c_str(), -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text16(ins, 3, e.name, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_text16(ins, 4, e.diag, -1, SQLITE_TRANSIENT);
+                    sqlite3_bind_int(ins, 5, e.year);
+                    if (sqlite3_step(ins) != SQLITE_DONE) ok = false;
+                    sqlite3_reset(ins);
+                }
+            }
+            sqlite3_finalize(ins);
+        } else ok = false;
+        if (ok) monDbExec(("PRAGMA user_version=" + to_string(MON_DATA_VERSION)).c_str());
+        monDbExec(ok ? "COMMIT" : "ROLLBACK");
+    }
+    importMonitorSeedIfPresent();
+    reloadMonitorCache();
+    return true;
+}
+// Поиск модели: точное совпадение кода, иначе код (не короче 5 знаков) как часть строки: «Samsung SyncMaster E1920NR (Digital)»
+bool lookupMonitor(const S& raw, MonInfo& out) {
+    S key = normKey(raw);
+    if (key.empty()) return false;
+    auto it = gMonMap.find(key);
+    if (it != gMonMap.end()) { out = it->second; return true; }
+    for (const auto& kv : gMonList)
+        if (kv.first.size() >= 5 && key.find(kv.first) != S::npos) { out = kv.second; return true; }
+    return false;
+}
+
 // ---------- база данных ПК (SQLite) ----------
 bool dbExec(const char* sql) {
     char* err = nullptr;
@@ -992,20 +1889,43 @@ bool dbExec(const char* sql) {
     if (err) sqlite3_free(err);
     return rc == SQLITE_OK;
 }
+// Данные о пользователях (подразделение и код, Ф.И.О., должность, местоположение, телефон) хранятся в отдельной
+// базе users.sqlite3, остальное - в pcbase.sqlite3. Базы подключены к одному соединению: читаются одним запросом (JOIN),
+// а записываются одной транзакцией, поэтому всегда согласованы между собой.
+static bool isUserField(int f) { return f == F_DEPT || f == F_FIO || f == F_POS || f == F_LOC || f == F_PHONE; }
+static const int USERF[5] = {F_DEPT, F_FIO, F_POS, F_LOC, F_PHONE};
+
 bool openDb() {
     error_code ec;
     if (!fs::exists(DBFILE, ec) && fs::exists(L"pcbase.db", ec))
         fs::rename(L"pcbase.db", DBFILE, ec);
     if (sqlite3_open16(DBFILE, &gdb) != SQLITE_OK) return false;
     sqlite3_busy_timeout(gdb, 3000);
+    {   // подключаем базу пользователей как «u»
+        string u8 = toUtf8(fs::absolute(fs::path(USERDBFILE)).wstring());
+        sqlite3_stmt* at = nullptr;
+        if (sqlite3_prepare_v2(gdb, "ATTACH DATABASE ?1 AS u", -1, &at, nullptr) != SQLITE_OK) return false;
+        sqlite3_bind_text(at, 1, u8.c_str(), -1, SQLITE_TRANSIENT);
+        int rc = sqlite3_step(at);
+        sqlite3_finalize(at);
+        if (rc != SQLITE_DONE) return false;
+    }
     string sql = "CREATE TABLE IF NOT EXISTS pc (";
+    bool firstCol = true;
     for (int i = 0; i < NF; i++) {
+        if (isUserField(i)) continue;
+        if (!firstCol) sql += ", ";
+        firstCol = false;
         sql += COLN[i];
         sql += " TEXT NOT NULL DEFAULT ''";
         if (i == F_NAME) sql += " PRIMARY KEY COLLATE NOCASE";
-        sql += (i + 1 < NF) ? ", " : ")";
     }
+    sql += ")";
     if (!dbExec(sql.c_str())) return false;
+    if (!dbExec("CREATE TABLE IF NOT EXISTS u.pc_user (pc_name TEXT PRIMARY KEY COLLATE NOCASE, "
+                "dept TEXT NOT NULL DEFAULT '', fio TEXT NOT NULL DEFAULT '', pos TEXT NOT NULL DEFAULT '', "
+                "loc TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '')")) return false;
+
     set<string> have;
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(gdb, "PRAGMA table_info(pc)", -1, &st, nullptr) == SQLITE_OK) {
@@ -1013,15 +1933,38 @@ bool openDb() {
         sqlite3_finalize(st);
     }
     for (int i = 0; i < NF; i++)
-        if (!have.count(COLN[i])) dbExec((string("ALTER TABLE pc ADD COLUMN ") + COLN[i] + " TEXT NOT NULL DEFAULT ''").c_str());
+        if (!isUserField(i) && !have.count(COLN[i])) dbExec((string("ALTER TABLE pc ADD COLUMN ") + COLN[i] + " TEXT NOT NULL DEFAULT ''").c_str());
+
+    // перенос пользовательских столбцов из старой основной базы в users.sqlite3
+    bool oldUserCols = false;
+    for (int f : USERF) if (have.count(COLN[f])) oldUserCols = true;
+    if (oldUserCols) {
+        string ins = "INSERT OR IGNORE INTO u.pc_user (pc_name", sel = " SELECT name";
+        for (int f : USERF) {
+            ins += string(", ") + COLN[f];
+            sel += have.count(COLN[f]) ? string(", ") + COLN[f] : string(", ''");
+        }
+        ins += ")";
+        sel += " FROM pc";
+        if (dbExec("BEGIN IMMEDIATE")) {
+            bool ok = dbExec((ins + sel).c_str());
+            dbExec(ok ? "COMMIT" : "ROLLBACK");
+            if (ok)                                           // столбцы убираем только после успешного переноса
+                for (int f : USERF)
+                    if (have.count(COLN[f])) dbExec((string("ALTER TABLE pc DROP COLUMN ") + COLN[f]).c_str());
+        }
+    }
     return true;
 }
 void loadDb() {
     db.clear();
     if (!gdb) return;
     string sql = "SELECT ";
-    for (int i = 0; i < NF; i++) { sql += COLN[i]; sql += (i + 1 < NF) ? ", " : " "; }
-    sql += "FROM pc ORDER BY name COLLATE NOCASE";
+    for (int i = 0; i < NF; i++) {
+        sql += isUserField(i) ? string("u.pc_user.") + COLN[i] : string("pc.") + COLN[i];
+        sql += (i + 1 < NF) ? ", " : " ";
+    }
+    sql += "FROM pc LEFT JOIN u.pc_user ON u.pc_user.pc_name = pc.name ORDER BY pc.name COLLATE NOCASE";
     sqlite3_stmt* st = nullptr;
     if (sqlite3_prepare_v2(gdb, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) return;
     while (sqlite3_step(st) == SQLITE_ROW) {
@@ -1036,25 +1979,41 @@ void loadDb() {
 }
 bool saveDb() {
     if (!gdb) return false;
-    bool began = dbExec("BEGIN IMMEDIATE");
-    bool ok = began && dbExec("DELETE FROM pc");
-    string sql = "INSERT OR REPLACE INTO pc (";
-    string ph;
-    for (int i = 0; i < NF; i++) { sql += COLN[i]; sql += (i + 1 < NF) ? ", " : ") VALUES ("; ph += (i + 1 < NF) ? "?," : "?"; }
-    sql += ph + ")";
-    sqlite3_stmt* st = nullptr;
-    if (ok && sqlite3_prepare_v2(gdb, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) ok = false;
-    for (size_t r = 0; ok && r < db.size(); r++) {
-        for (int i = 0; i < NF; i++) sqlite3_bind_text16(st, i + 1, db[r][i].c_str(), -1, SQLITE_TRANSIENT);
-        if (sqlite3_step(st) != SQLITE_DONE) ok = false;
-        sqlite3_reset(st);
+    bool began = dbExec("BEGIN IMMEDIATE");                // одна транзакция на обе базы
+    bool ok = began && dbExec("DELETE FROM pc") && dbExec("DELETE FROM u.pc_user");
+    string sqlPc = "INSERT OR REPLACE INTO pc (", phPc;
+    bool firstCol = true;
+    for (int i = 0; i < NF; i++) {
+        if (isUserField(i)) continue;
+        if (!firstCol) { sqlPc += ", "; phPc += ","; }
+        firstCol = false;
+        sqlPc += COLN[i];
+        phPc += "?";
     }
-    if (st) sqlite3_finalize(st);
+    sqlPc += ") VALUES (" + phPc + ")";
+    sqlite3_stmt* stPc = nullptr;
+    sqlite3_stmt* stUser = nullptr;
+    if (ok && sqlite3_prepare_v2(gdb, sqlPc.c_str(), -1, &stPc, nullptr) != SQLITE_OK) ok = false;
+    if (ok && sqlite3_prepare_v2(gdb, "INSERT OR REPLACE INTO u.pc_user (pc_name, dept, fio, pos, loc, phone) VALUES (?,?,?,?,?,?)",
+                                 -1, &stUser, nullptr) != SQLITE_OK) ok = false;
+    for (size_t r = 0; ok && r < db.size(); r++) {
+        int k = 1;
+        for (int i = 0; i < NF; i++)
+            if (!isUserField(i)) sqlite3_bind_text16(stPc, k++, db[r][i].c_str(), -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stPc) != SQLITE_DONE) ok = false;
+        sqlite3_reset(stPc);
+        sqlite3_bind_text16(stUser, 1, db[r][F_NAME].c_str(), -1, SQLITE_TRANSIENT);
+        for (int u = 0; u < 5; u++) sqlite3_bind_text16(stUser, u + 2, db[r][USERF[u]].c_str(), -1, SQLITE_TRANSIENT);
+        if (ok && sqlite3_step(stUser) != SQLITE_DONE) ok = false;
+        sqlite3_reset(stUser);
+    }
+    if (stPc) sqlite3_finalize(stPc);
+    if (stUser) sqlite3_finalize(stUser);
     if (ok) ok = dbExec("COMMIT");
     if (!ok) {
         S why = (const wchar_t*)sqlite3_errmsg16(gdb);
-        if (began) dbExec("ROLLBACK");
-        MessageBoxW(GetActiveWindow(), (L"Не удалось сохранить базу pcbase.sqlite3: " + why +
+        if (began) dbExec("ROLLBACK");                    // откатываются обе базы
+        MessageBoxW(GetActiveWindow(), (L"Не удалось сохранить базы pcbase.sqlite3 и users.sqlite3: " + why +
                     L"\n\nИзменения не записаны. Проверьте права на папку и не открыта ли база другой программой.").c_str(),
                     L"pcbase", MB_ICONERROR);
     }
@@ -1220,18 +2179,13 @@ S resolveIface(const S& fromSummary, const S& model, const map<S, S>& ata, const
     for (auto& a : aspiNvme) if (a.size() > 3 && nm.find(a) == 0) return L"M.2 (NVMe)";
     return guessIface(model);
 }
-static bool hasZeroRpm(const S& lo) {
-    for (size_t p = lo.find(L"0 rpm"); p != S::npos; p = lo.find(L"0 rpm", p + 1))
-        if (p == 0 || !iswdigit(lo[p - 1])) return true;
-    return false;
-}
 
 static S classifyHddOrSsd(const S& text) {
     S lo = lower(text);
     if (lo.empty()) return L"";
     if (lo.find(L"ssd") != S::npos || lo.find(L"nvme") != S::npos ||
         lo.find(L"solid state") != S::npos || lo.find(L"твердотельн") != S::npos ||
-        lo.find(L"non-rotational") != S::npos || hasZeroRpm(lo))
+        lo.find(L"non-rotational") != S::npos || lo.find(L"0 rpm") != S::npos)
         return L"SSD";
     if (lo.find(L"hdd") != S::npos || lo.find(L"hard disk") != S::npos ||
         lo.find(L"жесткий диск") != S::npos || lo.find(L"жёсткий диск") != S::npos ||
@@ -1727,13 +2681,6 @@ static DrvHit drvLookup(const string& modelRaw) {
     for (const char* pre : {"nvme ", "ata ", "scsi ", "sata ", "usb "}) {
         if (drvLowerAscii(s).rfind(pre, 0) == 0) { s = drvTrim(s.substr(strlen(pre))); break; }
     }
-// хвост « ATA Device» от AIDA64 мешает точному совпадению — срезаем
-    {
-        string lowS = drvLowerAscii(s);
-        size_t p = lowS.find(" ata device");
-        if (p != string::npos) s = drvTrim(s.substr(0, p));
-    }
-
     if (drvNorm(s).size() < 3) return hit;
 
     lock_guard<mutex> g(gDrvMtx);
@@ -2037,7 +2984,6 @@ Pc parseReport(const fs::path& path) {
     wistringstream ss(decode(readFile(path))); S line;
     S sect, sub;
     int ramSlots = 0;
-    S xmpFreq;          // частота из строки «Скорость памяти (XMP)»
     struct Dk { S model, size, iface, dtype; };
     // «модель (объём, интерфейс)» из строки «Дисковый накопитель»
     auto parseDiskLine = [](const S& val) {
@@ -2166,18 +3112,6 @@ Pc parseReport(const fs::path& path) {
                 if (K(L"Текущая частота") && r[F_RAMFREQ].empty()) r[F_RAMFREQ] = val;
                 if (K(L"Размер") && wcstod(val.c_str(), nullptr) > 0) ramSlots++;
             }
-       } else if (sect == L"SPD") {
-            } else if (sect == L"SPD") {
-            if (K(L"Скорость памяти (XMP)") || K(L"Скорость памяти") || K(L"Memory Speed")) {
-                S n, d; splitParen(val, n, d);          // «DDR4-3200 (1600 МГц)» -> n, d
-                S f = !d.empty() ? d : n;
-                if (has(f, L"МГц") || has(f, L"MHz") || has(f, L"MT/s")) {
-                    if (r[F_RAMFREQ].empty()) r[F_RAMFREQ] = f;
-                    if (K(L"Скорость памяти (XMP)")) xmpFreq = f;   // запоминаем XMP отдельно
-                }
-            }
-        } else if (sect == L"Монитор" && !mons.empty()) {
-        
         } else if (sect == L"Монитор" && !mons.empty()) {
             Mon& m = mons.back();
             if (K(L"Модель")) m.model = val;
@@ -2220,7 +3154,18 @@ Pc parseReport(const fs::path& path) {
 
     vector<S> mm, md, ms, dm, ds, di, dtList;
     if (disks.empty() && !storageDisks.empty()) disks = storageDisks;   // в «Суммарной информации» дисков нет - берём из «Хранения данных»
-    for (auto& m : mons) { mm.push_back(m.model.empty() ? m.name : m.model); md.push_back(m.diag); ms.push_back(m.sn); }
+    for (auto& m : mons) {
+        MonInfo mi;
+        bool found = lookupMonitor(m.model, mi) || lookupMonitor(m.name, mi);          // код модели из репорта -> название из справочника
+        if (found) {
+            mm.push_back(mi.name);
+            md.push_back(mi.diag.empty() ? m.diag : mi.diag + L"\"");
+        } else {
+            mm.push_back(m.model.empty() ? m.name : m.model);
+            md.push_back(m.diag);
+        }
+        ms.push_back(m.sn);
+    }
     for (auto& d : disks) {
         dm.push_back(d.model);
         ds.push_back(d.size);
@@ -2260,7 +3205,6 @@ Pc parseReport(const fs::path& path) {
 
     if (r[F_RAMTYPE].empty() && !ddrFound.empty()) r[F_RAMTYPE] = joinList(ddrFound);
     if (ramSlots > 0) r[F_RAMSLOTS] = to_wstring(ramSlots);
-        if (!xmpFreq.empty()) r[F_RAMFREQ] = xmpFreq;   // XMP имеет приоритет над «Текущей частотой» и «Скоростью памяти»
     r[F_GPU] = joinList(gpuM);
     r[F_VRAM] = joinList(gpuV);
     r[F_DISKCNT] = dm.empty() ? L"" : to_wstring(dm.size());
@@ -2447,6 +3391,46 @@ static S extractDepartmentFromAdKv(const map<S, S>& userKv) {
     return L"";
 }
 
+// ---- проверки по данным пользователя из AD ----
+static bool kvYes(const S& v) { S l = lower(trim(v)); return l == L"да" || l == L"true" || l == L"1" || l == L"yes" || l == L"истина"; }
+static bool kvNo(const S& v) { S l = lower(trim(v)); return l == L"нет" || l == L"false" || l == L"0" || l == L"no" || l == L"ложь"; }
+static S kvFirst(const map<S, S>& kv, initializer_list<const wchar_t*> keys) {
+    for (auto k : keys) { auto it = kv.find(k); if (it != kv.end() && !trim(it->second).empty()) return trim(it->second); }
+    return L"";
+}
+// отключённая учётная запись: «Отключена = Да» или «Включена = Нет»
+static bool adUserDisabled(const map<S, S>& kv) {
+    for (auto k : {L"Отключена", L"Отключён", L"Отключен", L"Отключено", L"Disabled"}) {
+        auto it = kv.find(k);
+        if (it != kv.end() && kvYes(it->second)) return true;
+    }
+    for (auto k : {L"Включена", L"Включён", L"Включен", L"Включено", L"Enabled"}) {
+        auto it = kv.find(k);
+        if (it != kv.end() && kvNo(it->second)) return true;
+    }
+    return false;
+}
+// имя компьютера (или список имён), прописанное у пользователя
+static S adUserComputers(const map<S, S>& kv) {
+    return kvFirst(kv, {L"Имя компьютера", L"Компьютер", L"Имя ПК", L"Компьютеры", L"Рабочая станция", L"Рабочие станции", L"Computer", L"Workstation"});
+}
+static bool adSameComputer(const S& list, const S& comp) {
+    S sc = shortHostName(comp);
+    if (sc.empty()) return false;
+    S cur;
+    auto flush = [&]() { bool eq = !trim(cur).empty() && shortHostName(cur) == sc; cur.clear(); return eq; };
+    for (wchar_t c : list) {
+        if (c == L',' || c == L';' || c == L' ' || c == L'\n' || c == L'\r' || c == L'\t') { if (flush()) return true; }
+        else cur += c;
+    }
+    return flush();
+}
+
+// Алгоритм:
+//  1) по имени ПК берём из AD логин пользователя (поле «Имя пользователя» компьютера);
+//  2) по логину находим пользователя; отключённые учётные записи игнорируются;
+//  3) из данных пользователя берём имя компьютера: если совпадает с исходным - вносим данные в базу;
+//  4) если не совпадает (или пользователя нет) - ищем пользователя (не отключённого), у которого прописано исходное имя ПК.
 void enrichPcFromAd(Pc& p, S& statusNote) {
     fs::path scriptPath = resolveAdScriptPath();
     error_code ec;
@@ -2461,51 +3445,71 @@ void enrichPcFromAd(Pc& p, S& statusNote) {
         return;
     }
 
-    S compQuery = L"\\\\" + cleanComp;
-    S psComp = L"& '" +
-               escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode Computer -Query '" +
-               escapePsSingleQuote(compQuery) + L"' -AsKeyValue";
-    S outComp;
-    if (!runPs(psComp, 25000, outComp)) {
-        statusNote = L" (ошибка вызова скрипта AD при поиске ПК)";
-        return;
-    }
-    map<S, S> compKv = parseAdKeyValueOutput(outComp, L"---COMP_END---");
-    if (compKv.empty()) {
-        statusNote = L" (ПК не найден в AD)";
-        return;
-    }
+    // вызов скрипта AD: -1 - ошибка запуска, 0 - пустой ответ, 1 - есть данные
+    auto callAd = [&](const wchar_t* mode, const S& query, const wchar_t* endMarker, map<S, S>& out) -> int {
+        S ps = L"& '" + escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode " + mode + L" -Query '" +
+               escapePsSingleQuote(query) + L"' -AsKeyValue";
+        S outTxt;
+        if (!runPs(ps, 25000, outTxt)) return -1;
+        out = parseAdKeyValueOutput(outTxt, endMarker);
+        return out.empty() ? 0 : 1;
+    };
+
+    map<S, S> compKv;
+    int rc = callAd(L"Computer", L"\\\\" + cleanComp, L"---COMP_END---", compKv);
+    if (rc < 0) { statusNote = L" (ошибка вызова скрипта AD при поиске ПК)"; return; }
+    if (rc == 0) { statusNote = L" (ПК не найден в AD)"; return; }
     if (p[F_OS].empty() && compKv.count(L"ОС")) p[F_OS] = compKv[L"ОС"];
 
     S userName = compKv.count(L"Имя пользователя") ? trim(compKv[L"Имя пользователя"]) : L"";
-    if (userName.empty()) {
-        statusNote = L" (в AD у ПК не указано «Имя пользователя»)";
+    map<S, S> chosen, legacyKv;
+    S chosenName, notes;
+    bool legacy = false;                 // у пользователя в AD не указан компьютер: запасной вариант
+
+    // 1-3) пользователь из записи ПК
+    if (!userName.empty()) {
+        map<S, S> kv;
+        int ru = callAd(L"User", userName, L"---USER_END---", kv);
+        if (ru < 0) { statusNote = L" (ошибка вызова скрипта AD при поиске пользователя «" + userName + L"»)"; return; }
+        if (ru == 0) {
+            notes = L" (пользователь «" + userName + L"» не найден в AD)";
+        } else if (adUserDisabled(kv)) {
+            notes = L" (учётная запись «" + userName + L"» отключена и пропущена)";
+        } else {
+            S comps = adUserComputers(kv);
+            if (comps.empty()) { legacy = true; legacyKv = kv; notes = L" (у пользователя «" + userName + L"» в AD не указан компьютер)"; }
+            else if (adSameComputer(comps, cleanComp)) { chosen = kv; chosenName = userName; }
+            else notes = L" (у пользователя «" + userName + L"» в AD указан другой ПК: " + comps + L")";
+        }
+    } else {
+        notes = L" (в AD у ПК не указано «Имя пользователя»)";
+    }
+
+    // 4) поиск пользователя, у которого прописано исходное имя ПК (отключённые не учитываются)
+    if (chosen.empty()) {
+        map<S, S> kv;
+        int rr = callAd(L"UserByComputer", cleanComp, L"---USER_END---", kv);
+        if (rr == 1 && !adUserDisabled(kv)) {
+            chosen = kv;
+            chosenName = kvFirst(kv, {L"Логин", L"Имя пользователя", L"Учётная запись"});
+            if (chosenName.empty()) chosenName = kvFirst(kv, {L"ФИО"});
+            notes += L" (найден по имени ПК)";
+        }
+    }
+    if (chosen.empty() && legacy) { chosen = legacyKv; chosenName = userName; }
+    if (chosen.empty()) {
+        statusNote = notes.empty() ? L" (подходящий пользователь в AD не найден)" : notes;
         return;
     }
 
-    S psUser = L"& '" +
-               escapePsSingleQuote(scriptPath.wstring()) + L"' -Mode User -Query '" +
-               escapePsSingleQuote(userName) + L"' -AsKeyValue";
-    S outUser;
-    if (!runPs(psUser, 25000, outUser)) {
-        statusNote = L" (ошибка вызова скрипта AD при поиске пользователя «" + userName + L"»)";
-        return;
-    }
-    map<S, S> userKv = parseAdKeyValueOutput(outUser, L"---USER_END---");
-    if (userKv.empty()) {
-        statusNote = L" (пользователь «" + userName + L"» не найден в AD)";
-        return;
-    }
-
-    if (userKv.count(L"ФИО")) p[F_FIO] = userKv[L"ФИО"];
-    if (userKv.count(L"Должность")) p[F_POS] = userKv[L"Должность"];
-    if (userKv.count(L"Телефон")) p[F_PHONE] = userKv[L"Телефон"];
-    if (userKv.count(L"Расположение")) p[F_LOC] = userKv[L"Расположение"];
-
-    S deptVal = extractDepartmentFromAdKv(userKv);
+    if (chosen.count(L"ФИО")) p[F_FIO] = chosen[L"ФИО"];
+    if (chosen.count(L"Должность")) p[F_POS] = chosen[L"Должность"];
+    if (chosen.count(L"Телефон")) p[F_PHONE] = chosen[L"Телефон"];
+    if (chosen.count(L"Расположение")) p[F_LOC] = chosen[L"Расположение"];
+    S deptVal = extractDepartmentFromAdKv(chosen);
     if (!deptVal.empty()) p[F_DEPT] = deptVal;
 
-    statusNote = L" (данные AD заполнены по пользователю: " + userName + L")";
+    statusNote = L" (данные AD заполнены по пользователю: " + chosenName + (notes.empty() ? L"" : notes) + L")";
 }
 
 // ---------- импорт / экспорт списка компьютеров (txt, csv, xls, xlsx) ----------
@@ -4872,12 +5876,14 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argc >= 4 && S(argv[1]) == L"--dump") {
         openSocketDb();
+        openMonitorDb();
         Pc p = parseReport(argv[2]);
         S t;
         for (int f = 0; f < NF; f++) t += S(LBL[f]) + L": " + p[f] + L"\r\n";
         ofstream o(argv[3], ios::binary);
         o << toUtf8(t);
         if (gsdb) sqlite3_close(gsdb);
+        if (gmdb) sqlite3_close(gmdb);
         return 0;
     }
 
@@ -4905,10 +5911,14 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
                     L"pcbase", MB_ICONERROR);
         return 1;
     }
+    if (!openMonitorDb())
+        MessageBoxW(0, L"Не удалось открыть справочник мониторов monitors.sqlite3: названия моделей мониторов брать будет неоткуда.",
+                    L"pcbase", MB_ICONWARNING);
     if (!openDb()) {
-        MessageBoxW(0, L"Не удалось открыть базу данных pcbase.sqlite3 рядом с программой.\nПроверьте права на запись в папку.",
+        MessageBoxW(0, L"Не удалось открыть базы данных pcbase.sqlite3 и users.sqlite3 рядом с программой.\nПроверьте права на запись в папку.",
                     L"pcbase", MB_ICONERROR);
         if (gsdb) sqlite3_close(gsdb);
+        if (gmdb) sqlite3_close(gmdb);
         return 1;
     }
     loadDb();
@@ -4954,6 +5964,7 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE, LPSTR, int show) {
         DispatchMessageW(&m);
     }
     if (gsdb) sqlite3_close(gsdb);
+    if (gmdb) sqlite3_close(gmdb);
     sqlite3_close(gdb);
     return 0;
 }
