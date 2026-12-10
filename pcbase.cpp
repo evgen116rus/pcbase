@@ -3197,7 +3197,7 @@ Pc parseReport(const fs::path& path) {
                         int w = _wtoi(v.c_str()), h = _wtoi(v.substr(x + 1).c_str());
                         if (w > 0 && h > 0) {
                             wchar_t buf[16];
-                            swprintf(buf, 16, L"%.1f", hypot((double)w, (double)h) / 96.0);
+                            swprintf(buf, 16, L"%.1f", std::hypot((double)w, (double)h) / 96.0);
                             mons.back().diag = buf;
                         }
                     }
@@ -3316,6 +3316,7 @@ static int dumpReportCli(const fs::path& inReport, const fs::path& outFile) {
     return 0;
 }
 
+// В функции wWinMain уберите неиспользуемые параметры
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
     if (cmdLine && *cmdLine) {
         int argc = 0;
