@@ -2816,695 +2816,760 @@ static bool drvFetchAndUpdate(HWND notifyHwnd) {
         string line = drvTrim(presetBody.substr(pos, nl == string::npos ? string::npos : nl - pos));
         pos = (nl == string::npos) ? presetBody.size() : nl + 1;
         if (line.empty() || line[0] == '#') continue;
-        size_t eq = line.find('=');
-        if (eq == string::npos) continue;
-        string k = drvLowerAscii(drvTrim(line.substr(0, eq)));
-        string v = drvLowerAscii(drvTrim(line.substr(eq + 1)));
-        if (v.find("ssd") != string::npos || v.find("nvme") != string::npos) presets.push_back({k, 'S'});
-        else if (v.find("hdd") != string::npos || v.find("rpm") != string::npos) presets.push_back({k, 'H'});
+        size_t sp = line.find_first_of(" \t");
+        if (sp == string::npos) continue;
+        string kw = drvLowerAscii(drvTrim(line.substr(0, sp)));
+        string tp2 = drvLowerAscii(drvTrim(line.substr(sp)));
+        if (kw.size() >= 2 && (tp2 == "ssd" || tp2 == "hdd")) presets.emplace_back(kw, tp2 == "ssd" ? 'S' : 'H');
     }
-    vector<DrvPat> allPats;
-    string smartBody = drvPsFetch("https://raw.githubusercontent.com/smartmontools/smartmontools/master/drivedb/drivedb.h");
-    if (!smartBody.empty()) {
+
+    vector<DrvPat> pats;
+    string driveDb = drvPsFetch("https://raw.githubusercontent.com/smartmontools/smartmontools/master/smartmontools/drivedb.h");
+    if (driveDb.empty())
+        driveDb = drvPsFetch("https://raw.githubusercontent.com/smartmontools/smartmontools/main/drivedb.h");
+    if (!driveDb.empty()) {
         fetched++;
-        drvParseSmartDrivedb(smartBody, presets, allRecs, allPats);
+        drvParseSmartDrivedb(driveDb, presets, allRecs, pats);
     }
-    if (fetched == 0 || allRecs.empty()) {
-        status(L"Не удалось загрузить базу моделей HDD/SSD (нет доступа в сеть или источник недоступен)");
+
+    if (fetched == 0 || (allRecs.empty() && pats.empty())) {
+        status(L"Не удалось загрузить данные HDD/SSD (проверьте интернет или лог hddssd_update.log).");
         return false;
     }
-    sqlite3* db = nullptr;
-    S err;
-    if (!drvOpenDb(&db, &err)) {
-        status(L"Ошибка открытия hddssd.sqlite3: " + err);
-        return false;
+
+    {
+        lock_guard<mutex> lk(gDrvMtx);
+        if (gDrvDb) {
+            drvSaveToDb(gDrvDb, allRecs, pats, tag);
+        }
     }
-    drvSaveToDb(db, allRecs, allPats, tag);
-    sqlite3_close(db);
-    closeDrvDb();
-    initDrvDb();
-    status(L"База HDD/SSD обновлена (" + to_wstring(allRecs.size()) + L" записей, релиз " + decode(tag) + L")");
+    if (gDrvDb) drvCacheLoad(gDrvDb);
+    status(L"База HDD/SSD обновлена (моделей: " + to_wstring(allRecs.size()) +
+           L", шаблонов: " + to_wstring(pats.size()) + L").");
     return true;
 }
 
 Pc parseReport(const fs::path& file) {
-    Pc p(NF);
-    p[F_FILE] = file.filename().wstring();
-    p[F_DATE] = fileDate(file);
+    Pc r(NF);
+    r[F_DATE] = fileDate(file);
+    r[F_FILE] = file.filename().wstring();
     wistringstream ss(decode(readFile(file)));
-    S line, sec, curKey, curVal;
-    map<S, S> kv;
-    vector<pair<S, S>> items;
-    vector<S> memRows, dmiRows, monRows;
-    map<S, S> ataIf;
-    vector<S> aspiNvme;
-
-    auto flush = [&]() {
-        curKey = clean(curKey); curVal = clean(curVal);
-        if (curKey.empty()) return;
-        items.push_back({curKey, curVal});
-        if (!kv.count(curKey)) kv[curKey] = curVal;
-        if (sec.find(L"DMI") != S::npos) dmiRows.push_back(curKey + L"  " + curVal);
-        if (sec.find(L"МОНИТОР") != S::npos || sec.find(L"DISPLAY") != S::npos || sec.find(L"MONITOR") != S::npos)
-            monRows.push_back(curKey + L"  " + curVal);
-        if (has(sec, L"ATA")) {
-            S m = lower(curKey);
-            size_t pos = m.find(L"id ");
-            if (pos != S::npos) {
-                S mod = normKey(m.substr(pos + 3));
-                for (auto& it2 : items)
-                    if (it2.first == curKey && has(it2.second, L"интерфейс")) { ataIf[mod] = ataIface(it2.second); break; }
-            }
-        }
-        curKey.clear(); curVal.clear();
-    };
-    auto endSec = [&]() {
-        flush();
-        if (sec.find(L"SPD") != S::npos && !items.empty()) {
-            S row;
-            for (auto& it2 : items) row += it2.first + L": " + it2.second + L"  ";
-            memRows.push_back(row);
-        }
-        items.clear();
-    };
+    S line, sec, curGpu, curMonKey, curAs, curDrv;
+    vector<S> cpus, mbs, rtype, rsize, rfreq, dmod, dtype, dsize, dif, gpus, vrams, aspiNvme;
+    int ramSlots = 0, diskCnt = 0;
+    map<S, S> ata;
+    map<S, Mon> mons;
+    vector<S> monOrder;
+    S osName, osVer, osSp, osBit, osBuildRaw, dmiSocket;
 
     while (getline(ss, line)) {
         if (!line.empty() && line.back() == L'\r') line.pop_back();
-        if (line.empty()) { flush(); continue; }
-        if (line.size() > 4 && line.compare(0, 3, L"---") == 0 && line.compare(line.size() - 3, 3, L"---") == 0) {
-            endSec();
-            sec = trim(line.substr(3, line.size() - 6));
+        if (trim(line).empty()) continue;
+        if (line.size() >= 8 && line.substr(0, 4) == L"--------" && line.substr(line.size() - 4) == L"--------") {
+            sec = lower(trim(line.substr(4, line.size() - 8)));
+            curGpu.clear(); curMonKey.clear(); curAs.clear(); curDrv.clear();
             continue;
         }
-        if (line.find(L"ASPI") != S::npos && has(line, L"NVMe")) {
-            for (auto& g : splitGaps(line)) {
-                S nk = normKey(g);
-                if (nk.size() > 4 && !has(g, L"aspi") && !has(g, L"nvme")) aspiNvme.push_back(nk);
+        bool secHas = [&](const wchar_t* s) { return sec.find(s) != S::npos; }(L"");
+        (void)secHas;
+
+        if (sec.find(L"логические диски") != S::npos || sec.find(L"logical drives") != S::npos) continue;
+
+        auto cols = splitGaps(line);
+        if (cols.size() < 2) continue;
+        S k = lower(cols[0]), v = clean(cols[1]);
+
+        if (sec.find(L"суммарная информация") != S::npos || sec == L"summary") {
+            if (k == L"компьютер" || k == L"computer name") r[F_NAME] = v;
+            else if (k == L"операционная система" || k == L"operating system") osName = v;
+            else if (k == L"пакет обновления ос" || k == L"os service pack") osSp = v;
+            else if (k == L"системная плата" || k == L"motherboard name") {
+                if (v.find(L"Неизвестно") == S::npos && lower(v) != L"unknown") mbs.push_back(v);
+            } else if (k == L"тип цп" || k == L"cpu type") {
+                S nm, dt; splitParen(v, nm, dt); cpus.push_back(nm);
+            } else if (k == L"системная память" || k == L"system memory") {
+                S nm, dt; splitParen(v, nm, dt);
+                if (r[F_RAMSIZE].empty()) r[F_RAMSIZE] = ramGb(nm);
+                if (!dt.empty()) {
+                    collectDdrTokens(dt, rtype);
+                    S sp = extractRamSpeedMhz(dt);
+                    if (!sp.empty()) rfreq.push_back(sp);
+                }
+            } else if (k == L"видеоадаптер" || k == L"video adapter") {
+                S nm, dt; splitParen(v, nm, dt);
+                if (find(gpus.begin(), gpus.end(), nm) == gpus.end()) gpus.push_back(nm);
+                if (!dt.empty() && find(vrams.begin(), vrams.end(), dt) == vrams.end()) vrams.push_back(dt);
+            } else if (k == L"монитор" || k == L"monitor") {
+                S nm, dt; splitParen(v, nm, dt);
+                S key = normKey(nm);
+                if (!key.empty()) {
+                    if (!mons.count(key)) monOrder.push_back(key);
+                    mons[key].model = nm;
+                    if (!dt.empty()) mons[key].diag = dt;
+                }
+            } else if (k == L"дисковый накопитель" || k == L"disk drive") {
+                S nm, dt; splitParen(v, nm, dt);
+                if (has(dt, L"usb")) continue;
+                diskCnt++;
+                dmod.push_back(nm);
+                auto pts = splitBy(dt, L',');
+                S di;
+                for (size_t i = 0; i < pts.size(); i++) {
+                    if (i == 0) {
+                        dsize.push_back(pts[i]);
+                        if (pts.size() == 1 && !has(pts[i], L"ГБ") && !has(pts[i], L"ТБ") && !has(pts[i], L"GB") && !has(pts[i], L"TB"))
+                            di = diskIface(pts[i]);
+                    } else if (di.empty()) di = diskIface(pts[i]);
+                }
+                dif.push_back(di);
+                dtype.push_back(guessDiskType(nm, di, dt));
+            } else if (k == L"первичный адрес ip" || k == L"primary ip address") r[F_IP] = v;
+        } else if (sec.find(L"операционная система") != S::npos || sec == L"operating system") {
+            if (k == L"название ос" || k == L"os name") osName = v;
+            else if (k == L"версия ос" || k == L"os version") osVer = v;
+            else if (k == L"пакет обновления ос" || k == L"os service pack") osSp = v;
+            else if (k == L"тип ядра ос" || k == L"os kernel type") {
+                if (has(v, L"64")) osBit = L"64-bit";
+                else if (has(v, L"32") || has(v, L"x86")) osBit = L"32-bit";
+            } else if (k == L"сборка ос" || k == L"os build" || k == L"версия и сборка ос") osBuildRaw = v;
+        } else if (sec.find(L"dmi") != S::npos) {
+            if (k == L"разъём цп" || k == L"разъем цп" || k == L"socket designation") {
+                if (!v.empty() && lower(v) != L"none" && lower(v) != L"unknown" && v.find(L"Неизвестно") == S::npos)
+                    dmiSocket = v;
+            } else if (k == L"производитель" || k == L"manufacturer") {
+                if (r[F_SERIAL].empty() && !v.empty()) {}
+            } else if (k == L"серийный номер" || k == L"serial number") {
+                if (r[F_SERIAL].empty() && !v.empty() && lower(v) != L"to be filled by o.e.m." &&
+                    lower(v) != L"default string" && lower(v) != L"none" && lower(v) != L"0" &&
+                    lower(v) != L"system serial number" && lower(v) != L"not applicable")
+                    r[F_SERIAL] = v;
+            }
+        } else if (sec == L"spd") {
+            if (k == L"имя модуля" || k == L"module name") {
+                ramSlots++;
+                S nm, dt; splitParen(v, nm, dt);
+                if (!dt.empty()) rsize.push_back(dt);
+            } else if (k == L"тип памяти" || k == L"memory type") {
+                collectDdrTokens(v, rtype);
+            } else if (k == L"скорость памяти" || k == L"memory speed") {
+                S sp = extractRamSpeedMhz(v);
+                if (!sp.empty()) rfreq.push_back(sp);
+            }
+        } else if (sec == L"ata") {
+            if (k == L"id модели" || k == L"model id") curDrv = normKey(v);
+            else if ((k == L"интерфейс" || k == L"interface") && !curDrv.empty()) ata[curDrv] = ataIface(v);
+            else if ((k == L"тип устройства" || k == L"device type") && !curDrv.empty() && ata[curDrv].empty()) ata[curDrv] = ataIface(v);
+        } else if (sec == L"aspi") {
+            if (k == L"идентификатор" || k == L"identifier") curAs = normKey(v);
+            else if ((k == L"адаптер" || k == L"host adapter") && has(v, L"nvme") && !curAs.empty()) aspiNvme.push_back(curAs);
+        } else if (sec.find(L"графический процессор") != S::npos || sec == L"gpu") {
+            if (k == L"графический процессор" || k == L"gpu") { S nm, dt; splitParen(v, nm, dt); curGpu = nm; }
+            else if (k == L"объём видеоозу" || k == L"объем видеоозу" || k == L"memory size") {
+                if (!curGpu.empty() && find(vrams.begin(), vrams.end(), v) == vrams.end()) vrams.push_back(v);
+            }
+        } else if (sec.find(L"монитор") != S::npos || sec == L"monitor") {
+            if (k == L"имя монитора" || k == L"monitor name") {
+                S nm, dt; splitParen(v, nm, dt);
+                curMonKey = normKey(nm);
+                if (!curMonKey.empty()) {
+                    if (!mons.count(curMonKey)) monOrder.push_back(curMonKey);
+                    if (mons[curMonKey].model.empty()) mons[curMonKey].model = nm;
+                    if (!dt.empty() && mons[curMonKey].diag.empty()) mons[curMonKey].diag = dt;
+                }
+            } else if ((k == L"id монитора" || k == L"monitor id") && !curMonKey.empty()) {
+                if (mons[curMonKey].name.empty()) mons[curMonKey].name = v;
+            } else if ((k == L"серийный номер" || k == L"serial number") && !curMonKey.empty()) {
+                if (lower(v) != L"неизвестно" && lower(v) != L"unknown" && v != L"0" && v != L"00000000")
+                    mons[curMonKey].sn = v;
             }
         }
-        if (iswspace(line[0])) {
-            S t = clean(line);
-            if (!t.empty()) curVal += (curVal.empty() ? L"" : L" ") + t;
-            continue;
+    }
+
+    if (r[F_NAME].empty()) r[F_NAME] = file.stem().wstring();
+    r[F_CPU] = joinUniqueList(cpus);
+    r[F_SOCKET] = lookupSocketInDb(r[F_CPU]);
+    if (r[F_SOCKET].empty()) r[F_SOCKET] = fallbackSocketFromCpu(r[F_CPU]);
+    if (r[F_SOCKET].empty()) r[F_SOCKET] = dmiSocket;
+
+    r[F_MB] = joinUniqueList(mbs);
+    r[F_RAMTYPE] = joinList(rtype);
+    if (!rsize.empty()) {
+        S tot = r[F_RAMSIZE];
+        S mods = joinList(rsize);
+        r[F_RAMSIZE] = tot.empty() ? mods : (tot + L" (" + mods + L")");
+    }
+    r[F_RAMFREQ] = joinUniqueList(rfreq);
+    if (ramSlots > 0) r[F_RAMSLOTS] = to_wstring(ramSlots);
+
+    for (size_t i = 0; i < dmod.size(); i++) {
+        dif[i] = resolveIface(dif[i], dmod[i], ata, aspiNvme);
+        if (dtype[i].empty()) dtype[i] = guessDiskType(dmod[i], dif[i], L"");
+    }
+    r[F_DISKIF] = joinList(dif);
+    r[F_DISKMODEL] = joinList(dmod);
+    r[F_DISKTYPE] = joinList(dtype);
+    r[F_DISKSIZE] = joinList(dsize);
+    if (diskCnt > 0) r[F_DISKCNT] = to_wstring(diskCnt);
+
+    r[F_GPU] = joinUniqueList(gpus);
+    r[F_VRAM] = joinUniqueList(vrams);
+
+    vector<S> mm, md, ms;
+    for (auto& key : monOrder) {
+        Mon& m = mons[key];
+        MonInfo mi;
+        S disp = m.model;
+        S diag = m.diag;
+        if (lookupMonitor(m.model, mi) || (!m.name.empty() && lookupMonitor(m.name, mi))) {
+            disp = mi.name;
+            if (!mi.diag.empty()) diag = mi.diag + L"\"";
         }
-        size_t c = line.find(L':');
-        if (c != S::npos) {
-            flush();
-            curKey = line.substr(0, c);
-            curVal = line.substr(c + 1);
-        } else {
-            S t = clean(line);
-            if (!t.empty()) { if (!curVal.empty()) curVal += L" "; curVal += t; }
+        if (!disp.empty()) mm.push_back(disp);
+        if (!diag.empty()) md.push_back(diag);
+        if (!m.sn.empty()) ms.push_back(m.sn);
+    }
+    r[F_MONMODEL] = joinList(mm);
+    r[F_MONDIAG] = joinList(md);
+    r[F_MONSN] = joinList(ms);
+
+    S fullOs = osName;
+    if (!osSp.empty() && !has(fullOs, osSp.c_str())) fullOs += L" " + osSp;
+    r[F_OS] = trim(fullOs);
+    if (osBit.empty()) {
+        if (has(osName, L"x64") || has(osName, L"64-bit")) osBit = L"64-bit";
+        else if (has(osName, L"x86") || has(osName, L"32-bit")) osBit = L"32-bit";
+    }
+    r[F_OSBIT] = osBit;
+    S vb = osVersionBuild(osBuildRaw.empty() ? (osName + L" " + osVer) : osBuildRaw, osName);
+    r[F_OSBUILD] = vb.empty() ? trim(osVer) : vb;
+
+    return r;
+}
+
+void mergeReport(Pc& dst, const Pc& rep) {
+    for (int i = 0; i < NF; i++) {
+        if (isUserField(i) || i == F_INV || i == F_NOTE || i == F_PING || i == F_UPTIME) continue;
+        if (i == F_SERIAL && rep[i].empty()) continue;
+        dst[i] = rep[i];
+    }
+}
+
+void refreshSocketsAndDiskTypes() {
+    for (auto& p : db) {
+        if (!p[F_CPU].empty()) {
+            S s = lookupSocketInDb(p[F_CPU]);
+            if (s.empty()) s = fallbackSocketFromCpu(p[F_CPU]);
+            if (!s.empty()) p[F_SOCKET] = s;
+        }
+        if (!p[F_DISKMODEL].empty()) {
+            auto mods = splitBy(p[F_DISKMODEL], L';');
+            auto ifs = splitBy(p[F_DISKIF], L';');
+            auto curTypes = splitBy(p[F_DISKTYPE], L';');
+            vector<S> newTypes;
+            for (size_t i = 0; i < mods.size(); i++) {
+                S curIf = i < ifs.size() ? ifs[i] : L"";
+                S curT = i < curTypes.size() ? curTypes[i] : L"";
+                S gt = guessDiskType(mods[i], curIf, curT);
+                newTypes.push_back(!gt.empty() ? gt : curT);
+            }
+            p[F_DISKTYPE] = joinList(newTypes);
         }
     }
-    endSec();
+}
 
-    auto get = [&](const wchar_t* k) -> S {
-        auto it = kv.find(k);
-        return it == kv.end() ? L"" : it->second;
+// ---------- сеть: ping и uptime ----------
+struct PingResult { bool ok = false; S text; S ip; };
+
+PingResult pingHost(const S& name, const S& ipHint) {
+    PingResult res;
+    S target = trim(name);
+    while (!target.empty() && target[0] == L'\\') target.erase(0, 1);
+
+    auto tryIp = [&](IPAddr addr) -> DWORD {
+        if (addr == INADDR_NONE || addr == 0) return (DWORD)-1;
+        HANDLE hIcmp = IcmpCreateFile();
+        if (hIcmp == INVALID_HANDLE_VALUE) return (DWORD)-1;
+        char sendData[32] = "pcbase_ping_check_0123456789abc";
+        BYTE replyBuf[sizeof(ICMP_ECHO_REPLY) + sizeof(sendData) + 32]{};
+        DWORD n = IcmpSendEcho(hIcmp, addr, sendData, sizeof(sendData), nullptr, replyBuf, sizeof(replyBuf), 1000);
+        DWORD rtt = (DWORD)-1;
+        if (n > 0) {
+            auto* rep = (PICMP_ECHO_REPLY)replyBuf;
+            if (rep->Status == IP_SUCCESS) {
+                rtt = rep->RoundTripTime;
+                in_addr ia{};
+                ia.S_un.S_addr = rep->Address;
+                wchar_t wbuf[64]{};
+                InetNtopW(AF_INET, &ia, wbuf, 64);
+                res.ip = wbuf;
+            }
+        }
+        IcmpCloseHandle(hIcmp);
+        return rtt;
     };
 
-    S sysName = get(L"Имя компьютера");
-    if (sysName.empty()) sysName = get(L"Computer Name");
-    size_t dot = sysName.find(L'.');
-    if (dot != S::npos) sysName = sysName.substr(0, dot);
-    p[F_NAME] = sysName;
-
-    S ip = get(L"Основной IP-адрес");
-    if (ip.empty()) ip = get(L"Primary IP Address");
-    if (ip.empty()) ip = get(L"IP-адрес");
-    if (ip.empty()) ip = get(L"IP Address");
-    p[F_IP] = ip;
-
-    S osFull = get(L"Версия ОС");
-    if (osFull.empty()) osFull = get(L"OS Version");
-    S osProduct = get(L"ОС");
-    if (osProduct.empty()) osProduct = get(L"OS");
-    S osArch = get(L"Архитектура ОС");
-    if (osArch.empty()) osArch = get(L"OS Architecture");
-    S osBuildCol = osVersionBuild(osFull, osProduct);
-    if (osBuildCol.empty()) osBuildCol = osVersionBuild(osProduct, osFull);
-    if (osBuildCol.empty()) osBuildCol = !osFull.empty() ? osFull : osProduct;
-    p[F_OSBUILD] = osBuildCol;
-
-    S osClean = osFull;
-    size_t spPos = osClean.find(L"Service Pack");
-    if (spPos != S::npos) osClean = trim(osClean.substr(0, spPos));
-    size_t bPos = osClean.find(L" (");
-    if (bPos != S::npos) osClean = trim(osClean.substr(0, bPos));
-    if (osClean.empty()) osClean = osProduct;
-    if (lower(osClean).rfind(L"microsoft ", 0) == 0) osClean = trim(osClean.substr(10));
-    size_t sp2 = osClean.find(L" Service Pack");
-    if (sp2 != S::npos) osClean = trim(osClean.substr(0, sp2));
-    p[F_OS] = osClean;
-
-    S bit;
-    if (has(osFull, L"64-bit") || has(osArch, L"64-bit") || has(osArch, L"x64") || has(osArch, L"amd64")) bit = L"64-bit";
-    else if (has(osFull, L"32-bit") || has(osArch, L"32-bit") || has(osArch, L"x86")) bit = L"32-bit";
-    p[F_OSBIT] = bit;
-
-    S cpuRaw = get(L"Тип ЦП");
-    if (cpuRaw.empty()) cpuRaw = get(L"CPU Type");
-    S cpuName, cpuDet;
-    splitParen(cpuRaw, cpuName, cpuDet);
-    p[F_CPU] = cpuName;
-    S sock = lookupSocketInDb(cpuName);
-    if (sock.empty()) sock = fallbackSocketFromCpu(cpuName);
-    p[F_SOCKET] = sock;
-
-    S mb = get(L"Системная плата");
-    if (mb.empty()) mb = get(L"Motherboard Name");
-    if (lower(mb) == L"unknown") mb.clear();
-    p[F_MB] = mb;
-
-    S gpuRaw = get(L"Видеоадаптер");
-    if (gpuRaw.empty()) gpuRaw = get(L"Video Adapter");
-    S gpuName, gpuDet;
-    splitParen(gpuRaw, gpuName, gpuDet);
-    p[F_GPU] = gpuName;
-    for (auto& part : splitBy(gpuDet, L','))
-        if (has(part, L"мб") || has(part, L"гб") || has(part, L"mb") || has(part, L"gb")) { p[F_VRAM] = ramGb(part); break; }
-
-    S ramTot = get(L"Системная память");
-    if (ramTot.empty()) ramTot = get(L"System Memory");
-    p[F_RAMSIZE] = ramGb(ramTot);
-
-    vector<S> rtypes, rfreqs;
-    int busy = 0;
-    for (auto& r : memRows) {
-        for (auto& f : splitGaps(r)) {
-            size_t c = f.find(L':');
-            if (c == S::npos) continue;
-            S k = trim(f.substr(0, c)), v = trim(f.substr(c + 1));
-            if (k == L"Тип памяти" || k == L"Memory Type") {
-                S rt = upper(v);
-                if (rt.rfind(L"DDR", 0) == 0) rtypes.push_back(rt);
-                else collectDdrTokens(v, rtypes);
+    DWORD rtt = (DWORD)-1;
+    if (!target.empty()) {
+        ADDRINFOW hints{}, *ai = nullptr;
+        hints.ai_family = AF_INET;
+        if (GetAddrInfoW(target.c_str(), nullptr, &hints, &ai) == 0 && ai) {
+            for (ADDRINFOW* p = ai; p; p = p->ai_next) {
+                auto* sin = (sockaddr_in*)p->ai_addr;
+                rtt = tryIp(sin->sin_addr.S_un.S_addr);
+                if (rtt != (DWORD)-1) break;
             }
-            if (k == L"Скорость памяти" || k == L"Memory Speed") {
-                S sp = extractRamSpeedMhz(v);
-                if (!sp.empty()) rfreqs.push_back(sp);
-            }
-        }
-        if (has(r, L"Тип памяти") || has(r, L"Скорость памяти") || has(r, L"Memory Type") || has(r, L"Memory Speed")) busy++;
-    }
-    vector<S> dmiTypes, dmiFreqs;
-    int dmiPopulated = 0;
-    for (auto& r : dmiRows) {
-        if (!has(r, L"memory device")) continue;
-        bool hasSize = false;
-        for (auto& f : splitGaps(r)) {
-            size_t c = f.find(L':');
-            if (c == S::npos) continue;
-            S k = lower(trim(f.substr(0, c))), v = trim(f.substr(c + 1));
-            if (k == L"size" && !v.empty() && lower(v) != L"no module installed" && !has(v, L"not installed") && v != L"0 kb" && v != L"0 mb")
-                hasSize = true;
-            if (k == L"type" && !v.empty() && lower(v) != L"unknown" && lower(v) != L"other") {
-                S uv = upper(v);
-                if (uv.rfind(L"DDR", 0) == 0) dmiTypes.push_back(uv);
-                else collectDdrTokens(v, dmiTypes);
-            }
-            if ((k == L"speed" || k == L"configured clock speed") && !v.empty()) {
-                S sp = extractRamSpeedMhz(v);
-                if (!sp.empty()) dmiFreqs.push_back(sp);
-            }
-        }
-        if (hasSize) dmiPopulated++;
-    }
-    if (rtypes.empty()) rtypes = dmiTypes;
-    if (rtypes.empty()) {
-        S ramChipset = get(L"Чипсет системной платы");
-        if (ramChipset.empty()) ramChipset = get(L"Motherboard Chipset");
-        collectDdrTokens(ramChipset, rtypes);
-    }
-    if (rfreqs.empty()) rfreqs = dmiFreqs;
-    if (busy == 0) busy = dmiPopulated;
-    p[F_RAMTYPE] = joinUniqueList(rtypes);
-    p[F_RAMFREQ] = joinUniqueList(rfreqs);
-    if (busy > 0) p[F_RAMSLOTS] = to_wstring(busy);
-
-    vector<S> difs, dmods, dtypes, dsizes;
-    for (auto& it2 : items) {
-        S kl = lower(it2.first);
-        if (kl == L"дисковый накопитель" || kl == L"disk drive" || kl == L"optical drive") continue;
-        if (kl.rfind(L"дисковый накопитель", 0) == 0 || kl.rfind(L"disk drive", 0) == 0 ||
-            kl.rfind(L"накопитель", 0) == 0 || kl.rfind(L"drive #", 0) == 0) {
-            S m, det;
-            splitParen(it2.second, m, det);
-            S sz, ifc;
-            for (auto& part : splitBy(det, L',')) {
-                if (has(part, L"гб") || has(part, L"тб") || has(part, L"gb") || has(part, L"tb")) sz = ramGb(part);
-                else if (has(part, L"sata") || has(part, L"nvme") || has(part, L"pci") || has(part, L"ide") || has(part, L"usb")) ifc = diskIface(part);
-            }
-            ifc = resolveIface(ifc, m, ataIf, aspiNvme);
-            if (!m.empty()) {
-                dmods.push_back(m);
-                difs.push_back(ifc);
-                dtypes.push_back(guessDiskType(m, ifc, det + L" " + it2.first));
-                dsizes.push_back(sz);
-            }
+            FreeAddrInfoW(ai);
         }
     }
-    p[F_DISKIF] = joinList(difs);
-    p[F_DISKMODEL] = joinList(dmods);
-    p[F_DISKTYPE] = joinList(dtypes);
-    p[F_DISKSIZE] = joinList(dsizes);
-    if (!dmods.empty()) p[F_DISKCNT] = to_wstring(dmods.size());
-
-    vector<Mon> mons;
-    Mon cur;
-    for (auto& r : monRows) {
-        for (auto& f : splitGaps(r)) {
-            size_t c = f.find(L':');
-            if (c == S::npos) continue;
-            S k = trim(f.substr(0, c)), v = trim(f.substr(c + 1));
-            if (k == L"Имя монитора" || k == L"Monitor Name") {
-                if (!cur.model.empty() || !cur.sn.empty()) { mons.push_back(cur); cur = Mon{}; }
-                cur.model = v;
-                MonInfo mi;
-                if (lookupMonitor(v, mi)) {
-                    cur.name = mi.name;
-                    if (!mi.diag.empty()) cur.diag = mi.diag + L"\"";
-                }
-            } else if (k == L"Серийный номер" || k == L"Serial Number") cur.sn = v;
-            else if (cur.diag.empty() && (k == L"Максимальное разрешение экрана" || k == L"Maximum Resolution")) {
-                size_t x = v.find(L'x');
-                if (x != S::npos) {
-                    int w = _wtoi(trim(v.substr(0, x)).c_str()), h = _wtoi(trim(v.substr(x + 1)).c_str());
-                    if (w == 1280 && h == 1024) cur.diag = L"17\"";
-                    else if (w == 1366 && h == 768) cur.diag = L"18.5\"";
-                    else if (w == 1440 && h == 900) cur.diag = L"19\"";
-                    else if (w == 1600 && h == 900) cur.diag = L"20\"";
-                    else if (w == 1680 && h == 1050) cur.diag = L"22\"";
-                    else if (w == 1920 && h == 1080) cur.diag = L"21.5-24\"";
-                }
-            }
+    if (rtt == (DWORD)-1 && !ipHint.empty()) {
+        in_addr ia{};
+        if (InetPtonW(AF_INET, trim(ipHint).c_str(), &ia) == 1) {
+            rtt = tryIp(ia.S_un.S_addr);
         }
     }
-    if (!cur.model.empty() || !cur.sn.empty()) mons.push_back(cur);
-    vector<S> mmods, mdiags, msns;
-    for (auto& m : mons) {
-        if (!m.name.empty()) mmods.push_back(m.name);
-        else if (!m.model.empty()) mmods.push_back(m.model);
-        if (!m.diag.empty()) mdiags.push_back(m.diag);
-        if (!m.sn.empty() && lower(m.sn) != L"none") msns.push_back(m.sn);
+    if (rtt != (DWORD)-1) {
+        res.ok = true;
+        res.text = L"В сети (" + to_wstring(rtt) + L" мс) — " + nowStr();
+    } else {
+        res.ok = false;
+        res.text = L"Недоступен — " + nowStr();
     }
-    p[F_MONMODEL] = joinList(mmods);
-    p[F_MONDIAG] = joinList(mdiags);
-    p[F_MONSN] = joinList(msns);
-
-    return p;
+    return res;
 }
 
-// ---------- пинг ----------
-int pingOnce(const S& host, DWORD timeoutMs) {
-    S h = trim(host);
-    while (!h.empty() && h[0] == L'\\') h.erase(0, 1);
-    size_t sl = h.find_first_of(L"/\\");
-    if (sl != S::npos) h = h.substr(0, sl);
-    if (h.empty() || !validHost(h)) return -1;
+S queryRemoteUptime(const S& host, const S& ipHint) {
+    S target = trim(host);
+    while (!target.empty() && target[0] == L'\\') target.erase(0, 1);
+    if (target.empty()) target = trim(ipHint);
+    if (!validHost(target)) return L"";
 
-    static once_flag wsaOnce;
-    call_once(wsaOnce, []() { WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd); });
-
-    ADDRINFOW hints{};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    ADDRINFOW* res = nullptr;
-    if (GetAddrInfoW(h.c_str(), nullptr, &hints, &res) != 0 || !res) return -1;
-    in_addr addr = ((sockaddr_in*)res->ai_addr)->sin_addr;
-    FreeAddrInfoW(res);
-
-    HANDLE ic = IcmpCreateFile();
-    if (ic == INVALID_HANDLE_VALUE) return -1;
-    char sendData[16] = "pcbase";
-    DWORD replySize = sizeof(ICMP_ECHO_REPLY) + sizeof(sendData) + 8;
-    vector<char> replyBuf(replySize);
-    DWORD n = IcmpSendEcho(ic, addr.S_un.S_addr, sendData, sizeof(sendData), nullptr,
-                           replyBuf.data(), replySize, timeoutMs);
-    int rtt = -1;
-    if (n > 0) {
-        auto* er = (ICMP_ECHO_REPLY*)replyBuf.data();
-        if (er->Status == IP_SUCCESS) rtt = (int)er->RoundTripTime;
-    }
-    IcmpCloseHandle(ic);
-    return rtt;
-}
-
-S formatPing(int rtt) {
-    if (rtt < 0) return L"не в сети";
-    return L"в сети (" + to_wstring(rtt) + L" мс)";
-}
-
-// ---------- время работы ПК (uptime по сети через WinRM / CIM / WMI) ----------
-S formatUptimeDuration(double totalSec) {
-    if (totalSec < 0) return L"";
-    long long sec = (long long)(totalSec + 0.5);
-    long long days = sec / 86400;
-    long long hours = (sec % 86400) / 3600;
-    long long mins = (sec % 3600) / 60;
+    S ps = L"$h='" + escapePsSingleQuote(target) + L"'; "
+           L"try { "
+           L"  $os = Get-CimInstance -ClassName Win32_OperatingSystem -ComputerName $h -OperationTimeoutSec 5 -ErrorAction Stop; "
+           L"  $boot = $os.LastBootUpTime; "
+           L"} catch { "
+           L"  try { "
+           L"    $w = Get-WmiObject -Class Win32_OperatingSystem -ComputerName $h -ErrorAction Stop; "
+           L"    $boot = $w.ConvertToDateTime($w.LastBootUpTime); "
+           L"  } catch { exit 1 } "
+           L"} "
+           L"$ts = (Get-Date) - $boot; "
+           L"if ($ts.TotalSeconds -lt 0) { exit 1 } "
+           L"$d = [int][Math]::Floor($ts.TotalDays); "
+           L"$hr = $ts.Hours; $mn = $ts.Minutes; "
+           L"Write-Output ($d.ToString() + ' дн. ' + $hr.ToString() + ' ч. ' + $mn.ToString() + ' мин.')";
     S out;
-    if (days > 0) out += to_wstring(days) + L" д ";
-    out += to_wstring(hours) + L" ч ";
-    out += to_wstring(mins) + L" мин";
-    return out;
+    if (runPs(ps, 12000, out)) {
+        S res = clean(out);
+        if (!res.empty()) return res;
+    }
+    return L"";
 }
 
-S queryRemoteUptime(const S& host) {
-    S h = trim(host);
-    while (!h.empty() && h[0] == L'\\') h.erase(0, 1);
-    size_t sl = h.find_first_of(L"/\\");
-    if (sl != S::npos) h = h.substr(0, sl);
-    if (h.empty() || !validHost(h)) return L"";
-
-    S ps = L"$t=$null; "
-           L"try { $c=New-CimInstance -Namespace root/cimv2 -ClassName MSFT_ComputerSystem -Property @{Name='.'} -ClientOnly -ErrorAction Stop; "
-           L"$cim=Get-CimInstance -ComputerName '" + escapePsSingleQuote(h) + L"' -ClassName Win32_OperatingSystem -OperationTimeoutSec 4 -ErrorAction Stop; "
-           L"if ($cim -and $cim.LastBootUpTime) { $t=[datetime]$cim.LastBootUpTime } } catch {}; "
-           L"if (-not $t) { try { $w=Get-WmiObject -ComputerName '" + escapePsSingleQuote(h) + L"' -Class Win32_OperatingSystem -ErrorAction Stop; "
-           L"if ($w -and $w.LastBootUpTime) { $t=[System.Management.ManagementDateTimeConverter]::ToDateTime($w.LastBootUpTime) } } catch {} }; "
-           L"if ($t) { [math]::Max(0, ((Get-Date) - $t).TotalSeconds) }";
-    S out;
-    if (!runPs(ps, 9000, out)) return L"";
-    out = trim(out);
-    if (out.empty()) return L"";
-    size_t nl = out.find_first_of(L"\r\n");
-    if (nl != S::npos) out = trim(out.substr(0, nl));
-    double sec = wcstod(out.c_str(), nullptr);
-    if (sec <= 0 && out != L"0") return L"";
-    return formatUptimeDuration(sec);
-}
-
-// ---------- импорт данных из Active Directory ----------
-struct AdMatch {
-    S computerName, samAccountName, cn, displayName, description, department, title, location, phone, info;
+// ---------- поиск пользователей в Active Directory через внешний PowerShell-скрипт ----------
+struct AdUserRecord {
+    S fullName, dept, pos, loc, phone, account;
 };
+vector<AdUserRecord> searchAdUsers(const S& query, S& errOut) {
+    vector<AdUserRecord> res;
+    error_code ec;
+    fs::path sp = fs::path(cfg.adScript);
+    if (!fs::exists(sp, ec)) {
+        errOut = L"Не найден скрипт Active Directory: " + sp.wstring();
+        return res;
+    }
+    S q = trim(query);
+    S cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+            sp.wstring() + L"\" -Query \"" + q + L"\"";
+    S out;
+    bool ok = runHiddenCapture(cmd, 25000, CP_UTF8, out);
+    wistringstream ss(out);
+    S line;
+    while (getline(ss, line)) {
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        line = trim(line);
+        if (line.empty()) continue;
+        if (lower(line).rfind(L"err:", 0) == 0) {
+            errOut = trim(line.substr(4));
+            continue;
+        }
+        auto cols = splitBy(line, L'\t');
+        if (cols.empty()) continue;
+        AdUserRecord r;
+        r.fullName = cols.size() > 0 ? cols[0] : L"";
+        r.dept     = cols.size() > 1 ? cols[1] : L"";
+        r.pos      = cols.size() > 2 ? cols[2] : L"";
+        r.loc      = cols.size() > 3 ? cols[3] : L"";
+        r.phone    = cols.size() > 4 ? cols[4] : L"";
+        r.account  = cols.size() > 5 ? cols[5] : L"";
+        if (!r.fullName.empty() || !r.account.empty()) res.push_back(r);
+    }
+    if (!ok && errOut.empty() && res.empty())
+        errOut = L"Ошибка выполнения " + sp.filename().wstring();
+    return res;
+}
 
-static S jsonUnescape(const S& s) {
+// ---------- импорт / экспорт (TSV, CSV, XLS/XLSX через PowerShell/Excel или XML) ----------
+S csvEscape(const S& v) {
+    S r = L"\"";
+    for (wchar_t c : v) {
+        if (c == L'"') r += L"\"\"";
+        else r += c;
+    }
+    r += L"\"";
+    return r;
+}
+
+bool exportToCsv(const fs::path& path, const vector<int>& rows) {
+    ofstream f(path, ios::binary);
+    if (!f) return false;
+    f << "\xEF\xBB\xBF";
+    S hdr;
+    for (int c = 0; c < NF; c++) {
+        if (c) hdr += L";";
+        hdr += csvEscape(LBL[c]);
+    }
+    f << toUtf8(hdr + L"\r\n");
+    for (int idx : rows) {
+        if (idx < 0 || idx >= (int)db.size()) continue;
+        S line;
+        for (int c = 0; c < NF; c++) {
+            if (c) line += L";";
+            line += csvEscape(db[idx][c]);
+        }
+        f << toUtf8(line + L"\r\n");
+    }
+    return true;
+}
+
+S xmlEscape(const S& s) {
     S r;
-    r.reserve(s.size());
-    for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] != L'\\' || i + 1 >= s.size()) { r += s[i]; continue; }
-        wchar_t c = s[++i];
-        if (c == L'"' || c == L'\\' || c == L'/') r += c;
-        else if (c == L'n') r += L'\n';
-        else if (c == L'r') r += L'\r';
-        else if (c == L't') r += L'\t';
-        else if (c == L'b') r += L'\b';
-        else if (c == L'f') r += L'\f';
-        else if (c == L'u' && i + 4 < s.size()) {
-            unsigned int code = 0;
-            bool ok = true;
-            for (int k = 0; k < 4; k++) {
-                wchar_t h = s[i + 1 + k];
-                code <<= 4;
-                if (h >= L'0' && h <= L'9') code |= (unsigned int)(h - L'0');
-                else if (h >= L'a' && h <= L'f') code |= (unsigned int)(h - L'a' + 10);
-                else if (h >= L'A' && h <= L'F') code |= (unsigned int)(h - L'A' + 10);
-                else { ok = false; break; }
-            }
-            if (ok) { r += (wchar_t)code; i += 4; }
-            else r += c;
-        } else r += c;
+    for (wchar_t c : s) {
+        if (c == L'&') r += L"&amp;";
+        else if (c == L'<') r += L"&lt;";
+        else if (c == L'>') r += L"&gt;";
+        else if (c == L'"') r += L"&quot;";
+        else r += c;
     }
     return r;
 }
 
-static bool parseAdJsonOutput(const S& rawOut, vector<AdMatch>& out, S& errMsg) {
-    out.clear();
-    errMsg.clear();
-    size_t start = rawOut.find(L'[');
-    size_t end = rawOut.rfind(L']');
-    if (start == S::npos || end == S::npos || end < start) {
-        errMsg = trim(rawOut).empty() ? L"Скрипт AD не вернул JSON-данные." : clean(rawOut);
-        return false;
+bool exportToExcelSpreadsheetXml(const fs::path& path, const vector<int>& rows) {
+    ofstream f(path, ios::binary);
+    if (!f) return false;
+    S x = L"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
+          L"<?mso-application progid=\"Excel.Sheet\"?>\r\n"
+          L"<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" "
+          L"xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\r\n"
+          L"<Worksheet ss:Name=\"PCBase\"><Table>\r\n<Row>";
+    for (int c = 0; c < NF; c++)
+        x += L"<Cell><Data ss:Type=\"String\">" + xmlEscape(LBL[c]) + L"</Data></Cell>";
+    x += L"</Row>\r\n";
+    for (int idx : rows) {
+        if (idx < 0 || idx >= (int)db.size()) continue;
+        x += L"<Row>";
+        for (int c = 0; c < NF; c++)
+            x += L"<Cell><Data ss:Type=\"String\">" + xmlEscape(db[idx][c]) + L"</Data></Cell>";
+        x += L"</Row>\r\n";
     }
-    S jsonArr = rawOut.substr(start, end - start + 1);
-    if (trim(jsonArr) == L"[]") return true;
-
-    string uJson = toUtf8(jsonArr);
-    static const regex objRx(R"(\{([^{}]*)\})");
-    static const regex propRx(R"lit("([^"]+)"\s*:\s*(?:"((?:\\.|[^"\\])*)"|([^,}\s]+)))lit");
-    sregex_iterator it(uJson.begin(), uJson.end(), objRx), endIt;
-    for (; it != endIt; ++it) {
-        string objStr = (*it)[1].str();
-        AdMatch m;
-        sregex_iterator pit(objStr.begin(), objStr.end(), propRx), pend;
-        for (; pit != pend; ++pit) {
-            S key = lower(trim(jsonUnescape(decode((*pit)[1].str()))));
-            S val = (*pit)[2].matched ? trim(jsonUnescape(decode((*pit)[2].str())))
-                                      : trim(jsonUnescape(decode((*pit)[3].str())));
-            if (lower(val) == L"null") val.clear();
-            if (key == L"computername" || key == L"pcname" || key == L"name") m.computerName = val;
-            else if (key == L"samaccountname" || key == L"username" || key == L"user") m.samAccountName = val;
-            else if (key == L"cn" || key == L"commonname") m.cn = val;
-            else if (key == L"displayname" || key == L"fio" || key == L"fullname") m.displayName = val;
-            else if (key == L"description" || key == L"desc") m.description = val;
-            else if (key == L"department" || key == L"dept") m.department = val;
-            else if (key == L"title" || key == L"position" || key == L"pos") m.title = val;
-            else if (key == L"location" || key == L"officelocation" || key == L"loc") m.location = val;
-            else if (key == L"telephonenumber" || key == L"phone" || key == L"telephone") m.phone = val;
-            else if (key == L"info" || key == L"comment" || key == L"note") m.info = val;
-        }
-        if (!m.computerName.empty() || !m.samAccountName.empty() || !m.displayName.empty() || !m.cn.empty())
-            out.push_back(m);
-    }
+    x += L"</Table></Worksheet></Workbook>\r\n";
+    f << toUtf8(x);
     return true;
 }
 
-static bool queryActiveDirectory(const vector<S>& pcNames, vector<AdMatch>& out, S& errMsg) {
-    out.clear();
-    errMsg.clear();
-    fs::path scriptPath = fs::path(cfg.adScript);
-    if (scriptPath.is_relative()) scriptPath = fs::current_path() / scriptPath;
+bool exportToXlsxViaExcel(const fs::path& xlsxPath, const vector<int>& rows) {
     error_code ec;
-    if (!fs::exists(scriptPath, ec)) {
-        errMsg = L"Не найден скрипт AD: " + scriptPath.wstring();
-        return false;
-    }
-
-    S listArg;
-    for (size_t i = 0; i < pcNames.size(); i++) {
-        S n = trim(pcNames[i]);
-        while (!n.empty() && n[0] == L'\\') n.erase(0, 1);
-        if (n.empty()) continue;
-        if (!listArg.empty()) listArg += L",";
-        listArg += L"'" + escapePsSingleQuote(n) + L"'";
-    }
-    S callCmd = L"& '" + escapePsSingleQuote(scriptPath.wstring()) + L"'";
-    if (!listArg.empty()) callCmd += L" -ComputerNames @(" + listArg + L")";
-    callCmd += L" | ConvertTo-Json -Depth 4 -Compress";
-
-    S rawOut;
-    bool ok = runPs(callCmd, 60000, rawOut);
-    if (!parseAdJsonOutput(rawOut, out, errMsg)) return false;
-    if (!ok && out.empty()) {
-        if (errMsg.empty()) errMsg = L"Ошибка выполнения скрипта Active Directory.";
-        return false;
-    }
-    return true;
+    fs::path tmpCsv = fs::temp_directory_path(ec) / L"pcbase_export_tmp.csv";
+    if (!exportToCsv(tmpCsv, rows)) return false;
+    S ps = L"$csv='" + escapePsSingleQuote(tmpCsv.wstring()) + L"'; "
+           L"$out='" + escapePsSingleQuote(xlsxPath.wstring()) + L"'; "
+           L"try { "
+           L"  $xl = New-Object -ComObject Excel.Application; "
+           L"  $xl.Visible = $false; $xl.DisplayAlerts = $false; "
+           L"  $wb = $xl.Workbooks.Open($csv, $null, $true, 6, '', '', $true, 2, ';'); "
+           L"  $wb.SaveAs($out, 51); "
+           L"  $wb.Close($false); $xl.Quit(); "
+           L"} catch { exit 1 }";
+    S out;
+    bool ok = runPs(ps, 30000, out);
+    fs::remove(tmpCsv, ec);
+    return ok && fs::exists(xlsxPath, ec);
 }
 
-static S normalizeAdPcName(const S& raw) {
-    S n = trim(raw);
-    while (!n.empty() && n[0] == L'\\') n.erase(0, 1);
-    size_t d = n.find(L'.');
-    if (d != S::npos) n = n.substr(0, d);
-    return n;
-}
-
-static S bestAdFio(const AdMatch& m) {
-    if (!m.displayName.empty()) return m.displayName;
-    if (!m.cn.empty()) return m.cn;
-    return m.samAccountName;
-}
-
-static S bestAdNote(const AdMatch& m) {
-    vector<S> parts;
-    auto addPart = [&](const S& label, const S& val) {
-        S v = cleanNote(val);
-        if (v.empty()) return;
-        for (const auto& ex : parts) if (lower(ex) == lower(v)) return;
-        parts.push_back(label.empty() ? v : (label + L": " + v));
-    };
-    addPart(L"", m.info);
-    addPart(L"AD desc", m.description);
-    addPart(L"Login", m.samAccountName);
-    S res;
-    for (const auto& p : parts) res += (res.empty() ? L"" : L" | ") + p;
-    return res;
-}
-
-static bool applyAdMatchesToDb(const vector<AdMatch>& matches, int& updatedCount, int& addedCount) {
-    updatedCount = 0;
-    addedCount = 0;
-    for (const auto& m : matches) {
-        S pcName = normalizeAdPcName(m.computerName);
-        if (pcName.empty()) continue;
-        int idx = findByName(pcName);
-        if (idx < 0) {
-            Pc row(NF);
-            row[F_NAME] = pcName;
-            row[F_DEPT] = clean(m.department);
-            row[F_FIO] = clean(bestAdFio(m));
-            row[F_POS] = clean(m.title);
-            row[F_LOC] = clean(m.location);
-            row[F_PHONE] = clean(m.phone);
-            row[F_NOTE] = bestAdNote(m);
-            db.push_back(row);
-            addedCount++;
+vector<vector<S>> parseDelimitedRows(const S& content, wchar_t delim) {
+    vector<vector<S>> rows;
+    vector<S> curRow;
+    S cell;
+    bool inQuotes = false;
+    for (size_t i = 0; i < content.size(); i++) {
+        wchar_t c = content[i];
+        if (inQuotes) {
+            if (c == L'"') {
+                if (i + 1 < content.size() && content[i + 1] == L'"') { cell += L'"'; i++; }
+                else inQuotes = false;
+            } else cell += c;
         } else {
-            bool changed = false;
-            auto setIfNotEmpty = [&](int f, const S& val) {
-                S cv = clean(val);
-                if (!cv.empty() && db[idx][f] != cv) { db[idx][f] = cv; changed = true; }
-            };
-            setIfNotEmpty(F_DEPT, m.department);
-            setIfNotEmpty(F_FIO, bestAdFio(m));
-            setIfNotEmpty(F_POS, m.title);
-            setIfNotEmpty(F_LOC, m.location);
-            setIfNotEmpty(F_PHONE, m.phone);
-            S noteVal = bestAdNote(m);
-            if (!noteVal.empty()) {
-                if (db[idx][F_NOTE].empty()) { db[idx][F_NOTE] = noteVal; changed = true; }
-                else if (lower(db[idx][F_NOTE]).find(lower(noteVal)) == S::npos) {
-                    db[idx][F_NOTE] = cleanNote(db[idx][F_NOTE] + L" | " + noteVal);
-                    changed = true;
-                }
-            }
-            if (changed) updatedCount++;
+            if (c == L'"') inQuotes = true;
+            else if (c == delim) { curRow.push_back(trim(cell)); cell.clear(); }
+            else if (c == L'\r') {}
+            else if (c == L'\n') {
+                curRow.push_back(trim(cell)); cell.clear();
+                rows.push_back(curRow); curRow.clear();
+            } else cell += c;
         }
     }
-    if (updatedCount > 0 || addedCount > 0) {
-        sortDbByName();
-        return saveDb();
+    if (!cell.empty() || !curRow.empty()) {
+        curRow.push_back(trim(cell));
+        rows.push_back(curRow);
     }
-    return true;
+    return rows;
+}
+
+int importFromSpreadsheet(const fs::path& file) {
+    S ext = lower(file.extension().wstring());
+    S text;
+    wchar_t delim = L';';
+    if (ext == L".xls" || ext == L".xlsx") {
+        error_code ec;
+        fs::path tmpTsv = fs::temp_directory_path(ec) / L"pcbase_import_tmp.txt";
+        S ps = L"$in='" + escapePsSingleQuote(file.wstring()) + L"'; "
+               L"$out='" + escapePsSingleQuote(tmpTsv.wstring()) + L"'; "
+               L"try { "
+               L"  $xl = New-Object -ComObject Excel.Application; "
+               L"  $xl.Visible = $false; $xl.DisplayAlerts = $false; "
+               L"  $wb = $xl.Workbooks.Open($in, $null, $true); "
+               L"  $wb.Worksheets.Item(1).SaveAs($out, 42); "
+               L"  $wb.Close($false); $xl.Quit(); "
+               L"} catch { exit 1 }";
+        S out;
+        if (runPs(ps, 30000, out) && fs::exists(tmpTsv, ec)) {
+            text = decode(readFile(tmpTsv));
+            delim = L'\t';
+            fs::remove(tmpTsv, ec);
+        } else {
+            text = decode(readFile(file));
+        }
+    } else {
+        text = decode(readFile(file));
+        if (text.find(L'\t') != S::npos) delim = L'\t';
+        else if (text.find(L';') != S::npos) delim = L';';
+        else delim = L',';
+    }
+    auto rows = parseDelimitedRows(text, delim);
+    if (rows.empty()) return 0;
+
+    vector<int> colMap(rows[0].size(), -1);
+    bool hasHeader = false;
+    for (size_t c = 0; c < rows[0].size(); c++) {
+        S h = lower(trim(rows[0][c]));
+        for (int f = 0; f < NF; f++) {
+            if (h == lower(LBL[f]) || h == decode(COLN[f])) {
+                colMap[c] = f;
+                hasHeader = true;
+                break;
+            }
+        }
+    }
+    if (!hasHeader) {
+        for (size_t c = 0; c < rows[0].size() && c < (size_t)NF; c++) colMap[c] = (int)c;
+    }
+
+    int updated = 0;
+    for (size_t r = hasHeader ? 1 : 0; r < rows.size(); r++) {
+        Pc item(NF);
+        for (size_t c = 0; c < rows[r].size() && c < colMap.size(); c++) {
+            if (colMap[c] >= 0) item[colMap[c]] = clean(rows[r][c]);
+        }
+        if (item[F_NAME].empty()) continue;
+        int idx = findByName(item[F_NAME]);
+        if (idx >= 0) {
+            for (int f = 0; f < NF; f++) if (!item[f].empty()) db[idx][f] = item[f];
+        } else {
+            db.push_back(item);
+        }
+        updated++;
+    }
+    if (updated > 0) {
+        sortDbByName();
+        saveDb();
+    }
+    return updated;
 }
 
 // ---------- интерфейс Win32 ----------
+HINSTANCE gInst;
+HWND gMain, gList, gSearch, gStatus, gProg, gBtnRep, gBtnPing, gBtnUp, gBtnSet;
+HFONT gFont, gFontBold;
+vector<int> gView;
+int gSortCol = F_NAME;
+bool gSortAsc = true;
+bool gColVisible[NF];
+vector<set<S>> gColFilter(NF);
+atomic<bool> gBusy{false};
+atomic<bool> gCancelPing{false};
+
 enum {
-    IDC_SEARCH = 101, IDC_CLEAR = 102, IDC_LIST = 103, IDC_STATUS = 104, IDC_PROG = 105,
-    IDM_SCAN = 201, IDM_PING_ALL = 202, IDM_PING_SEL = 203, IDM_EXPORT = 204,
-    IDM_DEL = 205, IDM_EDIT = 206, IDM_ADD = 207, IDM_COLS = 208, IDM_EXIT = 209,
-    IDM_HELP = 210, IDM_RUN_SCRIPT = 211, IDM_SET_SCRIPT = 212, IDM_SET_REPORTS = 213,
-    IDM_PERIODIC_PING = 214, IDM_UPTIME_ALL = 215, IDM_UPTIME_SEL = 216, IDM_UPDATE_SOCKETS = 217,
-    IDM_UPDATE_DRVDB = 218, IDM_AD_SYNC_ALL = 219, IDM_AD_SYNC_SEL = 220, IDM_SET_ADSCRIPT = 221,
-    IDC_EDIT_BASE = 300
+    ID_SEARCH = 101, ID_BTN_REP, ID_BTN_PING, ID_BTN_UP, ID_BTN_SET, ID_LIST, ID_PROG,
+    ID_CMD_ADD = 201, ID_CMD_EDIT, ID_CMD_DEL, ID_CMD_OPEN_REP, ID_CMD_RUN_REP,
+    ID_CMD_PING_SEL, ID_CMD_UP_SEL, ID_CMD_COPY_IP, ID_CMD_COPY_NAME,
+    ID_CMD_IMPORT_DIR, ID_CMD_IMPORT_FILE, ID_CMD_EXPORT_XLSX, ID_CMD_EXPORT_CSV,
+    ID_CMD_UPD_SOCKETS, ID_CMD_UPD_DRVDB, ID_CMD_CLEAR_FILTERS, ID_CMD_COLS
 };
-
-HWND gMain = nullptr, gSearch = nullptr, gClear = nullptr, gList = nullptr, gStatus = nullptr, gProg = nullptr;
-HFONT gFont = nullptr;
-vector<int> visCols;
-vector<int> viewRows;
-int sortCol = F_NAME;
-bool sortAsc = true;
-bool periodicPingEnabled = false;
-atomic<bool> busy{false};
-atomic<bool> cancelOp{false};
-
-void rebuildView() {
-    S q = lower(trim([&]() {
-        int len = GetWindowTextLengthW(gSearch);
-        S s(len, 0);
-        if (len > 0) GetWindowTextW(gSearch, &s[0], len + 1);
-        return s;
-    }()));
-    viewRows.clear();
-    for (int i = 0; i < (int)db.size(); i++) {
-        if (q.empty()) { viewRows.push_back(i); continue; }
-        bool match = false;
-        for (int f = 0; f < NF; f++) {
-            if (lower(db[i][f]).find(q) != S::npos) { match = true; break; }
-        }
-        if (match) viewRows.push_back(i);
-    }
-    if (sortCol >= 0 && sortCol < NF) {
-        int sc = sortCol; bool asc = sortAsc;
-        stable_sort(viewRows.begin(), viewRows.end(), [&](int a, int b) {
-            S va = lower(db[a][sc]), vb = lower(db[b][sc]);
-            if (va == vb) return a < b;
-            return asc ? (va < vb) : (va > vb);
-        });
-    }
-    ListView_SetItemCountEx(gList, (int)viewRows.size(), LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL);
-    InvalidateRect(gList, nullptr, TRUE);
-}
 
 void setStatus(const S& s) {
     if (gStatus) SetWindowTextW(gStatus, s.c_str());
 }
 
-void rebuildColumns() {
-    while (ListView_DeleteColumn(gList, 0)) {}
-    for (int i = 0; i < (int)visCols.size(); i++) {
-        int f = visCols[i];
-        LVCOLUMNW col{};
-        col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
-        col.fmt = LVCFMT_LEFT;
-        S title = LBL[f];
-        if (f == sortCol) title += sortAsc ? L" ▲" : L" ▼";
-        col.pszText = &title[0];
-        col.cx = COLW[f];
-        ListView_InsertColumn(gList, i, &col);
+void setBusy(bool b) {
+    gBusy = b;
+    EnableWindow(gBtnRep, !b);
+    EnableWindow(gBtnPing, !b);
+    EnableWindow(gBtnUp, !b);
+    EnableWindow(gBtnSet, !b);
+    ShowWindow(gProg, b ? SW_SHOW : SW_HIDE);
+}
+
+void rebuildView() {
+    S q = lower(trim([&]() {
+        int n = GetWindowTextLengthW(gSearch);
+        S s(n, 0);
+        if (n > 0) GetWindowTextW(gSearch, &s[0], n + 1);
+        return s;
+    }()));
+
+    gView.clear();
+    for (int i = 0; i < (int)db.size(); i++) {
+        bool ok = true;
+        if (!q.empty()) {
+            bool found = false;
+            for (int c = 0; c < NF; c++) {
+                if (lower(db[i][c]).find(q) != S::npos) { found = true; break; }
+            }
+            if (!found) ok = false;
+        }
+        for (int c = 0; ok && c < NF; c++) {
+            if (!gColFilter[c].empty() && !gColFilter[c].count(db[i][c])) ok = false;
+        }
+        if (ok) gView.push_back(i);
+    }
+
+    sort(gView.begin(), gView.end(), [&](int a, int b) {
+        S sa = lower(db[a][gSortCol]), sb = lower(db[b][gSortCol]);
+        return gSortAsc ? (sa < sb) : (sa > sb);
+    });
+
+    ListView_DeleteAllItems(gList);
+    for (int r = 0; r < (int)gView.size(); r++) {
+        int idx = gView[r];
+        LVITEMW it{};
+        it.mask = LVIF_TEXT | LVIF_PARAM;
+        it.iItem = r;
+        it.lParam = idx;
+        it.pszText = (LPWSTR)db[idx][0].c_str();
+        ListView_InsertItem(gList, &it);
+        for (int c = 1; c < NF; c++) {
+            ListView_SetItemText(gList, r, c, (LPWSTR)db[idx][c].c_str());
+        }
+    }
+    setStatus(L"Показано записей: " + to_wstring(gView.size()) + L" из " + to_wstring(db.size()));
+}
+
+void applyColumnVisibility() {
+    for (int c = 0; c < NF; c++) {
+        ListView_SetColumnWidth(gList, c, gColVisible[c] ? COLW[c] : 0);
     }
 }
 
-void initDefaultVisCols() {
-    visCols.clear();
-    for (int i = 0; i < NF; i++) visCols.push_back(i);
+void updateHeaderSortArrow() {
+    HWND hdr = ListView_GetHeader(gList);
+    if (!hdr) return;
+    for (int c = 0; c < NF; c++) {
+        HDITEMW hdi{};
+        hdi.mask = HDI_FORMAT | HDI_TEXT;
+        S title = LBL[c];
+        if (!gColFilter[c].empty()) title += L" [Ф]";
+        hdi.pszText = (LPWSTR)title.c_str();
+        Header_GetItem(hdr, c, &hdi);
+        hdi.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (c == gSortCol) hdi.fmt |= gSortAsc ? HDF_SORTUP : HDF_SORTDOWN;
+        Header_SetItem(hdr, c, &hdi);
+    }
 }
 
-void layoutControls(HWND h, int w, int hgt) {
-    int m = 8, topH = 24, sbH = 22, progW = 180;
-    int listTop = m + topH + m;
-    int listH = max(50, hgt - listTop - sbH - m);
-    MoveWindow(gSearch, m, m, 240, topH, TRUE);
-    MoveWindow(gClear, m + 246, m, 82, topH, TRUE);
-    MoveWindow(gList, m, listTop, max(50, w - 2 * m), listH, TRUE);
-    MoveWindow(gStatus, m, hgt - sbH, max(50, w - progW - 3 * m), sbH, TRUE);
-    MoveWindow(gProg, max(m, w - progW - m), hgt - sbH + 2, progW, sbH - 4, TRUE);
-}
+// ---------- диалог редактирования записи ПК + поиск в AD ----------
+struct EditCtx {
+    Pc data;
+    bool isNew = false;
+    HWND edits[NF]{};
+};
 
-struct EditDlgData { Pc pc; bool isNew = false; };
-static INT_PTR CALLBACK editDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* d = (EditDlgData*)GetWindowLongPtrW(hDlg, GWLP_USERDATA);
+INT_PTR CALLBACK EditDlgProc(HWND hd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* ctx = (EditCtx*)GetWindowLongPtrW(hd, GWLP_USERDATA);
     switch (msg) {
     case WM_INITDIALOG: {
-        d = (EditDlgData*)lp;
-        SetWindowLongPtrW(hDlg, GWLP_USERDATA, (LONG_PTR)d);
-        SetWindowTextW(hDlg, d->isNew ? L"Добавить ПК" : (L"Редактировать: " + d->pc[F_NAME]).c_str());
+        ctx = (EditCtx*)lp;
+        SetWindowLongPtrW(hd, GWLP_USERDATA, (LONG_PTR)ctx);
+        SetWindowTextW(hd, ctx->isNew ? L"Добавить компьютер" : (L"Карточка ПК: " + ctx->data[F_NAME]).c_str());
         int y = 12;
-        for (int f = 0; f < NF; f++) {
-            CreateWindowExW(0, L"STATIC", LBL[f], WS_CHILD | WS_VISIBLE, 12, y + 2, 165, 20, hDlg, nullptr, nullptr, nullptr);
-            DWORD st = WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL;
-            if (f == F_NAME && !d->isNew) st |= ES_READONLY;
-            HWND ed = CreateWindowExW(0, L"EDIT", d->pc[f].c_str(), st, 182, y, 360, 22, hDlg, (HMENU)(INT_PTR)(IDC_EDIT_BASE + f), nullptr, nullptr);
-            SendMessageW(ed, WM_SETFONT, (WPARAM)gFont, TRUE);
-            y += 26;
+        for (int i = 0; i < 16; i++) {
+            int f = i;
+            CreateWindowW(L"STATIC", LBL[f], WS_CHILD | WS_VISIBLE, 12, y + 3, 150, 20, hd, 0, gInst, 0);
+            ctx->edits[f] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ctx->data[f].c_str(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 168, y, 250, 22, hd, (HMENU)(INT_PTR)(1000 + f), gInst, 0);
+            y += 28;
         }
-        CreateWindowExW(0, L"BUTTON", L"ОК", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 360, y + 8, 85, 26, hDlg, (HMENU)IDOK, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE, 455, y + 8, 85, 26, hDlg, (HMENU)IDCANCEL, nullptr, nullptr);
+        int y2 = 12;
+        for (int i = 16; i < NF; i++) {
+            int f = i;
+            CreateWindowW(L"STATIC", LBL[f], WS_CHILD | WS_VISIBLE, 435, y2 + 3, 150, 20, hd, 0, gInst, 0);
+            ctx->edits[f] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ctx->data[f].c_str(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 590, y2, 250, 22, hd, (HMENU)(INT_PTR)(1000 + f), gInst, 0);
+            y2 += 26;
+        }
+        int by = max(y, y2) + 12;
+        CreateWindowW(L"BUTTON", L"Найти в AD (по Ф.И.О.)", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, by, 180, 28, hd, (HMENU)3001, gInst, 0);
+        CreateWindowW(L"BUTTON", L"Сохранить", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 630, by, 100, 28, hd, (HMENU)IDOK, gInst, 0);
+        CreateWindowW(L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 740, by, 100, 28, hd, (HMENU)IDCANCEL, gInst, 0);
+        EnumChildWindows(hd, [](HWND c, LPARAM f) -> BOOL { SendMessageW(c, WM_SETFONT, f, TRUE); return TRUE; }, (LPARAM)gFont);
+        SetWindowPos(hd, 0, 0, 0, 865, by + 75, SWP_NOMOVE | SWP_NOZORDER);
         return TRUE;
     }
     case WM_COMMAND:
-        if (LOWORD(wp) == IDOK && d) {
-            for (int f = 0; f < NF; f++) {
-                HWND ed = GetDlgItem(hDlg, IDC_EDIT_BASE + f);
-                int len = GetWindowTextLengthW(ed);
-                S s(len, 0);
-                if (len > 0) GetWindowTextW(ed, &s[0], len + 1);
-                d->pc[f] = (f == F_NOTE) ? cleanNote(s) : clean(s);
+        if (LOWORD(wp) == 3001 && ctx) {
+            wchar_t buf[256]{};
+            GetWindowTextW(ctx->edits[F_FIO], buf, 256);
+            S err;
+            auto list = searchAdUsers(buf, err);
+            if (!err.empty()) {
+                MessageBoxW(hd, err.c_str(), L"Active Directory", MB_ICONWARNING);
+            } else if (list.empty()) {
+                MessageBoxW(hd, L"Пользователи в Active Directory не найдены.", L"Active Directory", MB_ICONINFORMATION);
+            } else {
+                const auto& u = list[0];
+                if (!u.fullName.empty()) SetWindowTextW(ctx->edits[F_FIO], u.fullName.c_str());
+                if (!u.dept.empty()) SetWindowTextW(ctx->edits[F_DEPT], u.dept.c_str());
+                if (!u.pos.empty()) SetWindowTextW(ctx->edits[F_POS], u.pos.c_str());
+                if (!u.loc.empty()) SetWindowTextW(ctx->edits[F_LOC], u.loc.c_str());
+                if (!u.phone.empty()) SetWindowTextW(ctx->edits[F_PHONE], u.phone.c_str());
             }
-            if (d->pc[F_NAME].empty()) {
-                MessageBoxW(hDlg, L"Укажите имя ПК.", L"pcbase", MB_ICONWARNING);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDOK && ctx) {
+            for (int i = 0; i < NF; i++) {
+                int len = GetWindowTextLengthW(ctx->edits[i]);
+                S val(len, 0);
+                if (len > 0) GetWindowTextW(ctx->edits[i], &val[0], len + 1);
+                ctx->data[i] = (i == F_NOTE) ? cleanNote(val) : clean(val);
+            }
+            if (ctx->data[F_NAME].empty()) {
+                MessageBoxW(hd, L"Укажите имя ПК.", L"pcbase", MB_ICONWARNING);
                 return TRUE;
             }
-            EndDialog(hDlg, IDOK);
+            EndDialog(hd, IDOK);
             return TRUE;
         }
         if (LOWORD(wp) == IDCANCEL) {
-            EndDialog(hDlg, IDCANCEL);
+            EndDialog(hd, IDCANCEL);
             return TRUE;
         }
         break;
@@ -3512,586 +3577,651 @@ static INT_PTR CALLBACK editDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
     return FALSE;
 }
 
-bool showEditDialog(HWND parent, Pc& pc, bool isNew) {
-    EditDlgData d{pc, isNew};
-    size_t cap = sizeof(DLGTEMPLATE) + 64;
-    vector<BYTE> buf(cap, 0);
-    auto* dt = (DLGTEMPLATE*)buf.data();
-    dt->style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    dt->cdit = 0;
-    dt->x = 0; dt->y = 0; dt->cx = 380; dt->cy = 560;
-    INT_PTR r = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dt, parent, editDlgProc, (LPARAM)&d);
-    if (r == IDOK) { pc = d.pc; return true; }
+bool showEditDialog(HWND parent, Pc& item, bool isNew) {
+    EditCtx ctx{item, isNew};
+    alignas(4) BYTE tmpl[256]{};
+    auto* dlg = (DLGTEMPLATE*)tmpl;
+    dlg->style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    dlg->cx = 400; dlg->cy = 250;
+    if (DialogBoxIndirectParamW(gInst, dlg, parent, EditDlgProc, (LPARAM)&ctx) == IDOK) {
+        item = ctx.data;
+        return true;
+    }
     return false;
 }
 
-static INT_PTR CALLBACK colsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
+// ---------- диалог настроек ----------
+INT_PTR CALLBACK SettingsDlgProc(HWND hd, UINT msg, WPARAM wp, LPARAM) {
     switch (msg) {
     case WM_INITDIALOG: {
-        CreateWindowExW(0, L"BUTTON", L"Отметить все", WS_CHILD | WS_VISIBLE, 12, 10, 110, 24, hDlg, (HMENU)1001, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Снять все", WS_CHILD | WS_VISIBLE, 130, 10, 100, 24, hDlg, (HMENU)1002, nullptr, nullptr);
-        int col = 0, row = 0;
-        for (int f = 0; f < NF; f++) {
-            int x = 12 + col * 210, y = 42 + row * 22;
-            HWND cb = CreateWindowExW(0, L"BUTTON", LBL[f], WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                      x, y, 200, 20, hDlg, (HMENU)(INT_PTR)(2000 + f), nullptr, nullptr);
-            bool checked = find(visCols.begin(), visCols.end(), f) != visCols.end();
-            SendMessageW(cb, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
-            row++;
-            if (row >= 12) { row = 0; col++; }
-        }
-        int btnY = 42 + 12 * 22 + 10;
-        CreateWindowExW(0, L"BUTTON", L"ОК", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 240, btnY, 85, 26, hDlg, (HMENU)IDOK, nullptr, nullptr);
-        CreateWindowExW(0, L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE, 335, btnY, 85, 26, hDlg, (HMENU)IDCANCEL, nullptr, nullptr);
+        SetWindowTextW(hd, L"Настройки");
+        CreateWindowW(L"STATIC", L"Папка репортов:", WS_CHILD | WS_VISIBLE, 12, 16, 150, 20, hd, 0, gInst, 0);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", cfg.reports.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 170, 14, 290, 22, hd, (HMENU)401, gInst, 0);
+        CreateWindowW(L"STATIC", L"Скрипт сбора репорта:", WS_CHILD | WS_VISIBLE, 12, 48, 150, 20, hd, 0, gInst, 0);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", cfg.script.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 170, 46, 290, 22, hd, (HMENU)402, gInst, 0);
+        CreateWindowW(L"STATIC", L"Скрипт AD (PowerShell):", WS_CHILD | WS_VISIBLE, 12, 80, 150, 20, hd, 0, gInst, 0);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", cfg.adScript.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 170, 78, 290, 22, hd, (HMENU)403, gInst, 0);
+
+        CreateWindowW(L"BUTTON", L"Обновить сокеты (Web)", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 12, 118, 175, 28, hd, (HMENU)404, gInst, 0);
+        CreateWindowW(L"BUTTON", L"Обновить HDD/SSD (Web)", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 195, 118, 185, 28, hd, (HMENU)405, gInst, 0);
+
+        CreateWindowW(L"BUTTON", L"ОК", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 270, 160, 90, 28, hd, (HMENU)IDOK, gInst, 0);
+        CreateWindowW(L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 370, 160, 90, 28, hd, (HMENU)IDCANCEL, gInst, 0);
+        EnumChildWindows(hd, [](HWND c, LPARAM f) -> BOOL { SendMessageW(c, WM_SETFONT, f, TRUE); return TRUE; }, (LPARAM)gFont);
+        SetWindowPos(hd, 0, 0, 0, 485, 235, SWP_NOMOVE | SWP_NOZORDER);
         return TRUE;
     }
-    case WM_COMMAND: {
-        int id = LOWORD(wp);
-        if (id == 1001 || id == 1002) {
-            WPARAM st = (id == 1001) ? BST_CHECKED : BST_UNCHECKED;
-            for (int f = 0; f < NF; f++) SendMessageW(GetDlgItem(hDlg, 2000 + f), BM_SETCHECK, st, 0);
+    case WM_COMMAND:
+        if (LOWORD(wp) == 404) {
+            EndDialog(hd, 404);
             return TRUE;
         }
-        if (id == IDOK) {
-            vector<int> next;
-            for (int f = 0; f < NF; f++) {
-                if (SendMessageW(GetDlgItem(hDlg, 2000 + f), BM_GETCHECK, 0, 0) == BST_CHECKED)
-                    next.push_back(f);
-            }
-            if (next.empty()) {
-                MessageBoxW(hDlg, L"Выберите хотя бы один столбец.", L"pcbase", MB_ICONWARNING);
-                return TRUE;
-            }
-            visCols = next;
-            EndDialog(hDlg, IDOK);
+        if (LOWORD(wp) == 405) {
+            EndDialog(hd, 405);
             return TRUE;
         }
-        if (id == IDCANCEL) { EndDialog(hDlg, IDCANCEL); return TRUE; }
+        if (LOWORD(wp) == IDOK) {
+            wchar_t b1[512]{}, b2[512]{}, b3[512]{};
+            GetDlgItemTextW(hd, 401, b1, 512);
+            GetDlgItemTextW(hd, 402, b2, 512);
+            GetDlgItemTextW(hd, 403, b3, 512);
+            cfg.reports = trim(b1);
+            cfg.script = trim(b2);
+            cfg.adScript = trim(b3);
+            saveCfg();
+            EndDialog(hd, IDOK);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
+            EndDialog(hd, IDCANCEL);
+            return TRUE;
+        }
         break;
-    }
     }
     return FALSE;
 }
 
-void showColumnsDialog(HWND parent) {
-    size_t cap = sizeof(DLGTEMPLATE) + 64;
-    vector<BYTE> buf(cap, 0);
-    auto* dt = (DLGTEMPLATE*)buf.data();
-    dt->style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    dt->cx = 440; dt->cy = 220;
-    if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr), dt, parent, colsDlgProc, 0) == IDOK)
-        rebuildColumns();
+void showSettingsDialog(HWND parent) {
+    alignas(4) BYTE tmpl[256]{};
+    auto* dlg = (DLGTEMPLATE*)tmpl;
+    dlg->style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
+    dlg->cx = 240; dlg->cy = 120;
+    INT_PTR r = DialogBoxIndirectParamW(gInst, dlg, parent, SettingsDlgProc, 0);
+    if (r == 404) SendMessageW(parent, WM_COMMAND, ID_CMD_UPD_SOCKETS, 0);
+    else if (r == 405) SendMessageW(parent, WM_COMMAND, ID_CMD_UPD_DRVDB, 0);
 }
 
-void startScanReports() {
-    if (busy.exchange(true)) return;
-    cancelOp = false;
-    thread([=]() {
+// ---------- фоновые задачи ----------
+void startImportFolder(const fs::path& dir) {
+    if (gBusy) return;
+    setBusy(true);
+    thread([dir]() {
         error_code ec;
-        fs::path dir = fs::path(cfg.reports);
-        if (dir.is_relative()) dir = fs::current_path() / dir;
         vector<fs::path> files;
-        if (fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
-            for (auto& entry : fs::directory_iterator(dir, ec)) {
-                if (!entry.is_regular_file(ec)) continue;
-                S ext = lower(entry.path().extension().wstring());
-                if (ext == L".txt" || ext == L".log" || ext == L".ini") files.push_back(entry.path());
+        if (fs::exists(dir, ec)) {
+            for (auto& e : fs::directory_iterator(dir, ec)) {
+                if (!e.is_regular_file(ec)) continue;
+                S ext = lower(e.path().extension().wstring());
+                if (ext == L".txt" || ext == L".htm" || ext == L".html" || ext == L".rpf")
+                    files.push_back(e.path());
             }
         }
-        int total = (int)files.size(), updated = 0, added = 0;
-        PostMessageW(gMain, WM_REPORT_PROGRESS, 0, total);
-        for (int i = 0; i < total && !cancelOp; i++) {
-            Pc parsed = parseReport(files[i]);
-            if (!parsed[F_NAME].empty()) {
-                int idx = findByName(parsed[F_NAME]);
-                if (idx < 0) {
-                    db.push_back(parsed);
-                    added++;
-                } else {
-                    for (int f = F_NAME; f < NF; f++) {
-                        if (!parsed[f].empty()) db[idx][f] = parsed[f];
-                    }
-                    updated++;
-                }
+        int total = (int)files.size(), done = 0, updated = 0;
+        for (const auto& f : files) {
+            PostMessageW(gMain, WM_REPORT_PROGRESS, done, total);
+            Pc rep = parseReport(f);
+            if (!rep[F_NAME].empty()) {
+                int idx = findByName(rep[F_NAME]);
+                if (idx >= 0) mergeReport(db[idx], rep);
+                else db.push_back(rep);
+                updated++;
             }
-            if (i % 10 == 0 || i + 1 == total)
-                PostMessageW(gMain, WM_REPORT_PROGRESS, i + 1, total);
+            done++;
         }
         sortDbByName();
         saveDb();
-        PostMessageW(gMain, WM_REPORT_DONE, (WPARAM)added, (LPARAM)updated);
+        PostMessageW(gMain, WM_REPORT_DONE, updated, total);
     }).detach();
 }
 
-void startPing(const vector<int>& dbIndices, bool silent = false) {
-    if (dbIndices.empty()) { if (!silent) setStatus(L"Нет ПК для опроса ping."); return; }
-    if (busy.exchange(true)) return;
-    cancelOp = false;
-    thread([=]() {
-        int total = (int)dbIndices.size(), online = 0;
-        if (!silent) PostMessageW(gMain, WM_PING_PROGRESS, 0, total);
-        for (int i = 0; i < total && !cancelOp; i++) {
-            int idx = dbIndices[i];
+void startPingRows(vector<int> rows) {
+    if (gBusy || rows.empty()) return;
+    setBusy(true);
+    gCancelPing = false;
+    thread([rows]() {
+        int total = (int)rows.size(), okCnt = 0;
+        for (int i = 0; i < total; i++) {
+            if (gCancelPing) break;
+            int idx = rows[i];
             if (idx < 0 || idx >= (int)db.size()) continue;
-            S target = !db[idx][F_IP].empty() ? db[idx][F_IP] : db[idx][F_NAME];
-            int rtt = pingOnce(target, 900);
-            db[idx][F_PING] = formatPing(rtt);
-            if (rtt >= 0) online++;
-            if (!silent && (i % 5 == 0 || i + 1 == total))
-                PostMessageW(gMain, WM_PING_PROGRESS, i + 1, total);
+            PostMessageW(gMain, WM_PING_PROGRESS, i, total);
+            PingResult pr = pingHost(db[idx][F_NAME], db[idx][F_IP]);
+            db[idx][F_PING] = pr.text;
+            if (pr.ok) {
+                okCnt++;
+                if (db[idx][F_IP].empty() && !pr.ip.empty()) db[idx][F_IP] = pr.ip;
+            }
         }
         saveDb();
-        PostMessageW(gMain, WM_PING_DONE, (WPARAM)online, (LPARAM)(silent ? 1 : 0));
+        PostMessageW(gMain, WM_PING_DONE, okCnt, total);
     }).detach();
 }
 
-void startUptime(const vector<int>& dbIndices) {
-    if (dbIndices.empty()) { setStatus(L"Нет ПК для запроса времени работы."); return; }
-    if (busy.exchange(true)) return;
-    cancelOp = false;
-    thread([=]() {
-        int total = (int)dbIndices.size(), okCnt = 0;
-        PostMessageW(gMain, WM_UPTIME_PROGRESS, 0, total);
-        for (int i = 0; i < total && !cancelOp; i++) {
-            int idx = dbIndices[i];
+void startUptimeRows(vector<int> rows) {
+    if (gBusy || rows.empty()) return;
+    setBusy(true);
+    thread([rows]() {
+        int total = (int)rows.size(), okCnt = 0;
+        for (int i = 0; i < total; i++) {
+            int idx = rows[i];
             if (idx < 0 || idx >= (int)db.size()) continue;
-            S target = !db[idx][F_IP].empty() ? db[idx][F_IP] : db[idx][F_NAME];
-            S up = queryRemoteUptime(target);
-            if (!up.empty()) { db[idx][F_UPTIME] = up; okCnt++; }
-            PostMessageW(gMain, WM_UPTIME_PROGRESS, i + 1, total);
+            PostMessageW(gMain, WM_UPTIME_PROGRESS, i, total);
+            S up = queryRemoteUptime(db[idx][F_NAME], db[idx][F_IP]);
+            if (!up.empty()) {
+                db[idx][F_UPTIME] = up;
+                okCnt++;
+            }
         }
         saveDb();
-        PostMessageW(gMain, WM_UPTIME_DONE, (WPARAM)okCnt, (LPARAM)total);
+        PostMessageW(gMain, WM_UPTIME_DONE, okCnt, total);
     }).detach();
 }
 
-void startAdSync(const vector<int>& dbIndices) {
-    if (busy.exchange(true)) return;
-    cancelOp = false;
-    thread([=]() {
-        vector<S> names;
-        for (int idx : dbIndices) {
-            if (idx >= 0 && idx < (int)db.size() && !db[idx][F_NAME].empty())
-                names.push_back(db[idx][F_NAME]);
-        }
-        PostMessageW(gMain, WM_STATUS, 0, (LPARAM)new S(L"Запрос данных из Active Directory..."));
-        vector<AdMatch> matches;
-        S err;
-        bool ok = queryActiveDirectory(names, matches, err);
-        int upd = 0, add = 0;
-        if (ok) ok = applyAdMatchesToDb(matches, upd, add);
-        S msg;
-        if (!ok) msg = L"Ошибка AD: " + err;
-        else msg = L"AD синхронизация: обновлено " + to_wstring(upd) + L", добавлено " + to_wstring(add);
-        PostMessageW(gMain, WM_AD_DONE, (WPARAM)(ok ? 1 : 0), (LPARAM)new S(msg));
-    }).detach();
-}
-
-void exportCsv(HWND parent) {
-    wchar_t path[MAX_PATH] = L"pcbase_export.csv";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = parent;
-    ofn.lpstrFilter = L"CSV (*.csv)\0*.csv\0All (*.*)\0*.*\0";
-    ofn.lpstrFile = path;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    ofn.lpstrDefExt = L"csv";
-    if (!GetSaveFileNameW(&ofn)) return;
-    ofstream f(path, ios::binary);
-    if (!f) { MessageBoxW(parent, L"Не удалось создать файл экспорта.", L"pcbase", MB_ICONERROR); return; }
-    f << "\xEF\xBB\xBF";
-    for (size_t c = 0; c < visCols.size(); c++) {
-        if (c > 0) f << ";";
-        f << toUtf8(LBL[visCols[c]]);
+void runCollectReportForHost(const S& host) {
+    if (host.empty()) return;
+    error_code ec;
+    fs::path sp = fs::path(cfg.script);
+    if (!fs::exists(sp, ec)) {
+        MessageBoxW(gMain, (L"Не найден скрипт сбора репорта: " + sp.wstring()).c_str(), L"pcbase", MB_ICONWARNING);
+        return;
     }
-    f << "\r\n";
-    for (int rIdx : viewRows) {
-        for (size_t c = 0; c < visCols.size(); c++) {
-            if (c > 0) f << ";";
-            S val = db[rIdx][visCols[c]];
-            for (auto& ch : val) if (ch == L';' || ch == L'\r' || ch == L'\n') ch = L' ';
-            f << toUtf8(val);
-        }
-        f << "\r\n";
-    }
-    setStatus(L"Экспортировано строк: " + to_wstring(viewRows.size()));
-}
-
-void pickFolderAndSave(HWND parent, S& target, const wchar_t* title) {
-    BROWSEINFOW bi{};
-    bi.hwndOwner = parent;
-    bi.lpszTitle = title;
-    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
-    if (pidl) {
-        wchar_t buf[MAX_PATH];
-        if (SHGetPathFromIDListW(pidl, buf)) {
-            target = buf;
-            saveCfg();
-        }
-        CoTaskMemFree(pidl);
+    S cmd = L"cmd.exe /c \"\"" + sp.wstring() + L"\" " + host + L"\"";
+    runScript(cmd, sp.parent_path().wstring(), 120000, true, nullptr);
+    fs::path repFile = fs::path(cfg.reports) / (host + L".txt");
+    if (fs::exists(repFile, ec)) {
+        Pc rep = parseReport(repFile);
+        int idx = findByName(rep[F_NAME].empty() ? host : rep[F_NAME]);
+        if (idx >= 0) mergeReport(db[idx], rep);
+        else db.push_back(rep);
+        sortDbByName();
+        saveDb();
+        rebuildView();
     }
 }
 
-void pickFileAndSave(HWND parent, S& target, const wchar_t* filter) {
-    wchar_t buf[MAX_PATH];
-    wcsncpy(buf, target.c_str(), MAX_PATH - 1);
-    buf[MAX_PATH - 1] = 0;
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = parent;
-    ofn.lpstrFilter = filter;
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (GetOpenFileNameW(&ofn)) {
-        target = buf;
-        saveCfg();
+// ---------- меню и действия над строками ----------
+vector<int> selectedDbIndices() {
+    vector<int> res;
+    int i = -1;
+    while ((i = ListView_GetNextItem(gList, i, LVNI_SELECTED)) != -1) {
+        if (i >= 0 && i < (int)gView.size()) res.push_back(gView[i]);
+    }
+    return res;
+}
+
+void copyTextToClipboard(HWND hw, const S& txt) {
+    if (!OpenClipboard(hw)) return;
+    EmptyClipboard();
+    size_t bytes = (txt.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hg) {
+        memcpy(GlobalLock(hg), txt.c_str(), bytes);
+        GlobalUnlock(hg);
+        SetClipboardData(CF_UNICODETEXT, hg);
+    }
+    CloseClipboard();
+}
+
+void showRowContextMenu(HWND hw, POINT pt) {
+    auto sel = selectedDbIndices();
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_CMD_ADD, L"Добавить ПК...");
+    if (!sel.empty()) {
+        AppendMenuW(m, MF_STRING, ID_CMD_EDIT, L"Редактировать...");
+        AppendMenuW(m, MF_STRING, ID_CMD_DEL, L"Удалить");
+        AppendMenuW(m, MF_SEPARATOR, 0, 0);
+        AppendMenuW(m, MF_STRING, ID_CMD_PING_SEL, L"Ping выбранных");
+        AppendMenuW(m, MF_STRING, ID_CMD_UP_SEL, L"Время работы выбранных");
+        AppendMenuW(m, MF_STRING, ID_CMD_RUN_REP, L"Собрать репорт AIDA64");
+        AppendMenuW(m, MF_STRING, ID_CMD_OPEN_REP, L"Открыть файл репорта");
+        AppendMenuW(m, MF_SEPARATOR, 0, 0);
+        AppendMenuW(m, MF_STRING, ID_CMD_COPY_NAME, L"Копировать имя ПК");
+        AppendMenuW(m, MF_STRING, ID_CMD_COPY_IP, L"Копировать IP-адрес");
+    }
+    AppendMenuW(m, MF_SEPARATOR, 0, 0);
+    AppendMenuW(m, MF_STRING, ID_CMD_IMPORT_DIR, L"Загрузить репорты из папки");
+    AppendMenuW(m, MF_STRING, ID_CMD_IMPORT_FILE, L"Импорт из Excel / CSV...");
+    AppendMenuW(m, MF_STRING, ID_CMD_EXPORT_XLSX, L"Экспорт в Excel (.xlsx)...");
+    AppendMenuW(m, MF_STRING, ID_CMD_EXPORT_CSV, L"Экспорт в CSV...");
+    AppendMenuW(m, MF_SEPARATOR, 0, 0);
+    AppendMenuW(m, MF_STRING, ID_CMD_CLEAR_FILTERS, L"Сбросить все фильтры");
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, nullptr);
+    DestroyMenu(m);
+}
+
+void showColumnHeaderMenu(HWND hw, int col, POINT pt) {
+    if (col < 0 || col >= NF) return;
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 5001, L"Сортировать А -> Я");
+    AppendMenuW(m, MF_STRING, 5002, L"Сортировать Я -> А");
+    AppendMenuW(m, MF_SEPARATOR, 0, 0);
+    AppendMenuW(m, MF_STRING, 5003, L"Сбросить фильтр столбца");
+    AppendMenuW(m, MF_STRING, 5004, L"Сбросить все фильтры");
+    AppendMenuW(m, MF_SEPARATOR, 0, 0);
+
+    set<S> uniq;
+    for (const auto& p : db) uniq.insert(p[col]);
+    vector<S> vals(uniq.begin(), uniq.end());
+    sort(vals.begin(), vals.end(), [](const S& a, const S& b) { return lower(a) < lower(b); });
+    int maxItems = min<int>((int)vals.size(), 40);
+    for (int i = 0; i < maxItems; i++) {
+        S disp = vals[i].empty() ? L"(пусто)" : vals[i];
+        if (disp.size() > 50) disp = disp.substr(0, 47) + L"...";
+        UINT flags = MF_STRING | (gColFilter[col].count(vals[i]) ? MF_CHECKED : 0);
+        AppendMenuW(m, flags, 6000 + i, disp.c_str());
+    }
+
+    int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, nullptr);
+    DestroyMenu(m);
+    if (cmd == 5001) { gSortCol = col; gSortAsc = true; updateHeaderSortArrow(); rebuildView(); }
+    else if (cmd == 5002) { gSortCol = col; gSortAsc = false; updateHeaderSortArrow(); rebuildView(); }
+    else if (cmd == 5003) { gColFilter[col].clear(); updateHeaderSortArrow(); rebuildView(); }
+    else if (cmd == 5004) {
+        for (int c = 0; c < NF; c++) gColFilter[c].clear();
+        updateHeaderSortArrow();
+        rebuildView();
+    } else if (cmd >= 6000 && cmd < 6000 + maxItems) {
+        const S& v = vals[cmd - 6000];
+        if (gColFilter[col].count(v)) gColFilter[col].erase(v);
+        else gColFilter[col].insert(v);
+        updateHeaderSortArrow();
+        rebuildView();
     }
 }
 
-vector<int> getSelectedDbIndices() {
-    vector<int> r;
-    int idx = -1;
-    while ((idx = ListView_GetNextItem(gList, idx, LVNI_SELECTED)) != -1) {
-        if (idx >= 0 && idx < (int)viewRows.size()) r.push_back(viewRows[idx]);
-    }
-    return r;
+// ---------- оконная процедура главного окна ----------
+void layoutMain(int w, int h) {
+    int pad = 8, topH = 28, botH = 24;
+    int btnW = 125, setW = 95, gap = 6;
+    int rightBtns = btnW * 3 + setW + gap * 4;
+    int searchW = max(120, w - pad * 2 - rightBtns);
+
+    MoveWindow(gSearch, pad, pad, searchW, topH, TRUE);
+    int x = pad + searchW + gap;
+    MoveWindow(gBtnRep, x, pad, btnW, topH, TRUE); x += btnW + gap;
+    MoveWindow(gBtnPing, x, pad, btnW, topH, TRUE); x += btnW + gap;
+    MoveWindow(gBtnUp, x, pad, btnW, topH, TRUE); x += btnW + gap;
+    MoveWindow(gBtnSet, x, pad, setW, topH, TRUE);
+
+    int listY = pad * 2 + topH;
+    int listH = max(50, h - listY - botH - pad);
+    MoveWindow(gList, pad, listY, max(100, w - pad * 2), listH, TRUE);
+
+    int botY = h - botH;
+    int progW = 180;
+    MoveWindow(gStatus, pad, botY + 3, max(100, w - pad * 2 - progW - gap), botH - 4, TRUE);
+    MoveWindow(gProg, w - pad - progW, botY + 3, progW, botH - 6, TRUE);
 }
 
-vector<int> getAllDbIndices() {
-    vector<int> r;
-    for (int i = 0; i < (int)db.size(); i++) r.push_back(i);
-    return r;
-}
-
-LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+LRESULT CALLBACK MainWndProc(HWND hw, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        gMain = h;
-        gFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-        gSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                  0, 0, 10, 10, h, (HMENU)IDC_SEARCH, nullptr, nullptr);
-        SendMessageW(gSearch, EM_SETCUEBANNER, FALSE, (LPARAM)L"Поиск по всем полям...");
-        gClear = CreateWindowExW(0, L"BUTTON", L"Сброс", WS_CHILD | WS_VISIBLE,
-                                 0, 0, 10, 10, h, (HMENU)IDC_CLEAR, nullptr, nullptr);
+        gFont = CreateFontW(-14, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        gFontBold = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+
+        gSearch = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+            0, 0, 100, 24, hw, (HMENU)ID_SEARCH, gInst, 0);
+        SendMessageW(gSearch, EM_SETCUEBANNER, TRUE, (LPARAM)L"Поиск по всем полям...");
+
+        gBtnRep = CreateWindowW(L"BUTTON", L"Обновить репорты", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 100, 24, hw, (HMENU)ID_BTN_REP, gInst, 0);
+        gBtnPing = CreateWindowW(L"BUTTON", L"Ping всех", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 100, 24, hw, (HMENU)ID_BTN_PING, gInst, 0);
+        gBtnUp = CreateWindowW(L"BUTTON", L"Uptime всех", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 100, 24, hw, (HMENU)ID_BTN_UP, gInst, 0);
+        gBtnSet = CreateWindowW(L"BUTTON", L"Настройки", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 100, 24, hw, (HMENU)ID_BTN_SET, gInst, 0);
+
         gList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
-                                0, 0, 10, 10, h, (HMENU)IDC_LIST, nullptr, nullptr);
-        ListView_SetExtendedListViewStyle(gList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-        gStatus = CreateWindowExW(0, L"STATIC", L"Готово", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
-                                  0, 0, 10, 10, h, (HMENU)IDC_STATUS, nullptr, nullptr);
-        gProg = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE,
-                                0, 0, 10, 10, h, (HMENU)IDC_PROG, nullptr, nullptr);
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
+            0, 0, 100, 100, hw, (HMENU)ID_LIST, gInst, 0);
+        ListView_SetExtendedListViewStyle(gList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP);
 
-        for (HWND w : {gSearch, gClear, gList, gStatus}) SendMessageW(w, WM_SETFONT, (WPARAM)gFont, TRUE);
+        for (int c = 0; c < NF; c++) {
+            gColVisible[c] = true;
+            LVCOLUMNW col{};
+            col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            col.pszText = (LPWSTR)LBL[c];
+            col.cx = COLW[c];
+            col.iSubItem = c;
+            ListView_InsertColumn(gList, c, &col);
+        }
 
-        HMENU hBar = CreateMenu();
-        HMENU hFile = CreatePopupMenu();
-        AppendMenuW(hFile, MF_STRING, IDM_SCAN, L"Сканировать репорты AIDA64");
-        AppendMenuW(hFile, MF_STRING, IDM_RUN_SCRIPT, L"Запустить скрипт сбора репортов");
-        AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hFile, MF_STRING, IDM_ADD, L"Добавить ПК...");
-        AppendMenuW(hFile, MF_STRING, IDM_EDIT, L"Редактировать выбранный ПК...");
-        AppendMenuW(hFile, MF_STRING, IDM_DEL, L"Удалить выбранные ПК");
-        AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hFile, MF_STRING, IDM_EXPORT, L"Экспорт в CSV...");
-        AppendMenuW(hFile, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hFile, MF_STRING, IDM_EXIT, L"Выход");
-        AppendMenuW(hBar, MF_POPUP, (UINT_PTR)hFile, L"Файл");
+        gStatus = CreateWindowW(L"STATIC", L"Готово", WS_CHILD | WS_VISIBLE, 0, 0, 100, 20, hw, 0, gInst, 0);
+        gProg = CreateWindowW(PROGRESS_CLASSW, L"", WS_CHILD | PBS_SMOOTH, 0, 0, 100, 20, hw, (HMENU)ID_PROG, gInst, 0);
 
-        HMENU hNet = CreatePopupMenu();
-        AppendMenuW(hNet, MF_STRING, IDM_PING_ALL, L"Пинговать все ПК");
-        AppendMenuW(hNet, MF_STRING, IDM_PING_SEL, L"Пинговать выбранные ПК");
-        AppendMenuW(hNet, MF_STRING, IDM_PERIODIC_PING, L"Периодический пинг (5 мин)");
-        AppendMenuW(hNet, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hNet, MF_STRING, IDM_UPTIME_ALL, L"Время работы всех ПК");
-        AppendMenuW(hNet, MF_STRING, IDM_UPTIME_SEL, L"Время работы выбранных ПК");
-        AppendMenuW(hNet, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hNet, MF_STRING, IDM_AD_SYNC_ALL, L"Синхронизировать с AD (все ПК)");
-        AppendMenuW(hNet, MF_STRING, IDM_AD_SYNC_SEL, L"Синхронизировать с AD (выбранные ПК)");
-        AppendMenuW(hBar, MF_POPUP, (UINT_PTR)hNet, L"Сеть и AD");
-
-        HMENU hDb = CreatePopupMenu();
-        AppendMenuW(hDb, MF_STRING, IDM_UPDATE_SOCKETS, L"Обновить базу сокетов из сети");
-        AppendMenuW(hDb, MF_STRING, IDM_UPDATE_DRVDB, L"Обновить базу HDD/SSD из сети");
-        AppendMenuW(hDb, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(hDb, MF_STRING, IDM_COLS, L"Настройка столбцов...");
-        AppendMenuW(hBar, MF_POPUP, (UINT_PTR)hDb, L"Справочники и вид");
-
-        HMENU hCfg = CreatePopupMenu();
-        AppendMenuW(hCfg, MF_STRING, IDM_SET_REPORTS, L"Папка репортов...");
-        AppendMenuW(hCfg, MF_STRING, IDM_SET_SCRIPT, L"Скрипт сбора репортов...");
-        AppendMenuW(hCfg, MF_STRING, IDM_SET_ADSCRIPT, L"Скрипт запроса AD...");
-        AppendMenuW(hBar, MF_POPUP, (UINT_PTR)hCfg, L"Настройки");
-
-        AppendMenuW(hBar, MF_STRING, IDM_HELP, L"Справка");
-        SetMenu(h, hBar);
-
-        initDefaultVisCols();
-        rebuildColumns();
+        EnumChildWindows(hw, [](HWND c, LPARAM f) -> BOOL { SendMessageW(c, WM_SETFONT, f, TRUE); return TRUE; }, (LPARAM)gFont);
+        updateHeaderSortArrow();
         rebuildView();
-        setStatus(L"Записей в базе: " + to_wstring(db.size()));
+        SetTimer(hw, ID_TIMER_PERIODIC_PING, 15 * 60 * 1000, nullptr);
         return 0;
     }
     case WM_SIZE:
-        layoutControls(h, LOWORD(lp), HIWORD(lp));
+        layoutMain(LOWORD(lp), HIWORD(lp));
         return 0;
-    case WM_NOTIFY: {
-        auto* nm = (NMHDR*)lp;
-        if (nm->hwndFrom == gList) {
-            if (nm->code == LVN_GETDISPINFOW) {
-                auto* di = (NMLVDISPINFOW*)lp;
-                int rowIdx = di->item.iItem, colIdx = di->item.iSubItem;
-                if (rowIdx >= 0 && rowIdx < (int)viewRows.size() && colIdx >= 0 && colIdx < (int)visCols.size()) {
-                    int dbIdx = viewRows[rowIdx], f = visCols[colIdx];
-                    if (di->item.mask & LVIF_TEXT) {
-                        wcsncpy(di->item.pszText, db[dbIdx][f].c_str(), di->item.cchTextMax - 1);
-                        di->item.pszText[di->item.cchTextMax - 1] = 0;
-                    }
-                }
-                return 0;
-            }
-            if (nm->code == LVN_COLUMNCLICK) {
-                auto* nmlv = (NMLISTVIEW*)lp;
-                if (nmlv->iSubItem >= 0 && nmlv->iSubItem < (int)visCols.size()) {
-                    int f = visCols[nmlv->iSubItem];
-                    if (sortCol == f) sortAsc = !sortAsc;
-                    else { sortCol = f; sortAsc = true; }
-                    rebuildColumns();
-                    rebuildView();
-                }
-                return 0;
-            }
-            if (nm->code == NM_DBLCLK) {
-                SendMessageW(h, WM_COMMAND, IDM_EDIT, 0);
-                return 0;
-            }
-        }
-        break;
-    }
-    case WM_COMMAND: {
-        int id = LOWORD(wp), code = HIWORD(wp);
-        if (id == IDC_SEARCH && code == EN_CHANGE) { rebuildView(); return 0; }
-        if (id == IDC_CLEAR) { SetWindowTextW(gSearch, L""); rebuildView(); return 0; }
-        switch (id) {
-        case IDM_SCAN: startScanReports(); break;
-        case IDM_RUN_SCRIPT: {
-            fs::path sp = fs::path(cfg.script);
-            if (sp.is_relative()) sp = fs::current_path() / sp;
-            runScript(L"\"" + sp.wstring() + L"\"", sp.parent_path().wstring(), 300000, true, nullptr);
-            break;
-        }
-        case IDM_ADD: {
-            Pc np(NF);
-            if (showEditDialog(h, np, true)) {
-                int ex = findByName(np[F_NAME]);
-                if (ex >= 0) db[ex] = np;
-                else db.push_back(np);
-                sortDbByName();
-                saveDb();
-                rebuildView();
-                setStatus(L"Сохранено: " + np[F_NAME]);
-            }
-            break;
-        }
-        case IDM_EDIT: {
-            auto sel = getSelectedDbIndices();
-            if (sel.empty()) { MessageBoxW(h, L"Выберите ПК в списке.", L"pcbase", MB_ICONINFORMATION); break; }
-            Pc copy = db[sel[0]];
-            if (showEditDialog(h, copy, false)) {
-                db[sel[0]] = copy;
-                saveDb();
-                rebuildView();
-                setStatus(L"Обновлено: " + copy[F_NAME]);
-            }
-            break;
-        }
-        case IDM_DEL: {
-            auto sel = getSelectedDbIndices();
-            if (sel.empty()) break;
-            if (MessageBoxW(h, (L"Удалить выбранные записи (" + to_wstring(sel.size()) + L")?").c_str(),
-                            L"pcbase", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                sort(sel.rbegin(), sel.rend());
-                for (int idx : sel) if (idx >= 0 && idx < (int)db.size()) db.erase(db.begin() + idx);
-                saveDb();
-                rebuildView();
-                setStatus(L"Записей в базе: " + to_wstring(db.size()));
-            }
-            break;
-        }
-        case IDM_EXPORT: exportCsv(h); break;
-        case IDM_PING_ALL: startPing(getAllDbIndices(), false); break;
-        case IDM_PING_SEL: startPing(getSelectedDbIndices(), false); break;
-        case IDM_PERIODIC_PING: {
-            periodicPingEnabled = !periodicPingEnabled;
-            HMENU hMenu = GetMenu(h);
-            CheckMenuItem(hMenu, IDM_PERIODIC_PING, MF_BYCOMMAND | (periodicPingEnabled ? MF_CHECKED : MF_UNCHECKED));
-            if (periodicPingEnabled) SetTimer(h, ID_TIMER_PERIODIC_PING, 300000, nullptr);
-            else KillTimer(h, ID_TIMER_PERIODIC_PING);
-            setStatus(periodicPingEnabled ? L"Периодический пинг включён (5 мин)" : L"Периодический пинг выключен");
-            break;
-        }
-        case IDM_UPTIME_ALL: startUptime(getAllDbIndices()); break;
-        case IDM_UPTIME_SEL: startUptime(getSelectedDbIndices()); break;
-        case IDM_AD_SYNC_ALL: startAdSync(getAllDbIndices()); break;
-        case IDM_AD_SYNC_SEL: startAdSync(getSelectedDbIndices()); break;
-        case IDM_UPDATE_SOCKETS: {
-            if (busy.exchange(true)) break;
-            thread([h]() {
-                SocketWebUpdateResult r = updateSocketsFromWeb(h);
-                reloadSocketCache();
-                PostMessageW(h, WM_SOCKETS_DONE, 0, (LPARAM)new S(r.summary));
-            }).detach();
-            break;
-        }
-        case IDM_UPDATE_DRVDB: {
-            if (busy.exchange(true)) break;
-            thread([h]() {
-                drvFetchAndUpdate(h);
-                PostMessageW(h, WM_DRVDB_DONE, 0, 0);
-            }).detach();
-            break;
-        }
-        case IDM_COLS: showColumnsDialog(h); break;
-        case IDM_SET_REPORTS: pickFolderAndSave(h, cfg.reports, L"Выберите папку с репортами AIDA64"); break;
-        case IDM_SET_SCRIPT: pickFileAndSave(h, cfg.script, L"Scripts (*.cmd;*.bat;*.ps1)\0*.cmd;*.bat;*.ps1\0All (*.*)\0*.*\0"); break;
-        case IDM_SET_ADSCRIPT: pickFileAndSave(h, cfg.adScript, L"PowerShell (*.ps1)\0*.ps1\0All (*.*)\0*.*\0"); break;
-        case IDM_HELP:
-            MessageBoxW(h, L"pcbase — учёт ПК по репортам AIDA64, ping, uptime и Active Directory.\n"
-                           L"Клик по заголовку столбца сортирует таблицу; двойной клик открывает карточку ПК.",
-                        L"Справка — pcbase", MB_ICONINFORMATION);
-            break;
-        case IDM_EXIT: PostMessageW(h, WM_CLOSE, 0, 0); break;
-        }
-        return 0;
-    }
     case WM_TIMER:
-        if (wp == ID_TIMER_PERIODIC_PING && periodicPingEnabled) startPing(getAllDbIndices(), true);
+        if (wp == ID_TIMER_PERIODIC_PING && !gBusy && !db.empty()) {
+            vector<int> all(db.size());
+            for (int i = 0; i < (int)db.size(); i++) all[i] = i;
+            startPingRows(all);
+        }
         return 0;
+    case WM_STATUS: {
+        auto* ps = (S*)lp;
+        if (ps) { setStatus(*ps); delete ps; }
+        return 0;
+    }
     case WM_PING_PROGRESS:
     case WM_REPORT_PROGRESS:
     case WM_UPTIME_PROGRESS: {
-        int cur = (int)wp, tot = max(1, (int)lp);
-        SendMessageW(gProg, PBM_SETRANGE, 0, MAKELPARAM(0, tot));
+        int cur = (int)wp, tot = (int)lp;
+        SendMessageW(gProg, PBM_SETRANGE32, 0, max(1, tot));
         SendMessageW(gProg, PBM_SETPOS, cur, 0);
+        const wchar_t* tag = (msg == WM_PING_PROGRESS) ? L"Ping: " : (msg == WM_UPTIME_PROGRESS ? L"Uptime: " : L"Репорты: ");
+        setStatus(S(tag) + to_wstring(cur) + L" / " + to_wstring(tot));
         return 0;
     }
     case WM_PING_DONE:
-        busy = false;
-        SendMessageW(gProg, PBM_SETPOS, 0, 0);
+        setBusy(false);
         rebuildView();
-        if (lp == 0) setStatus(L"Пинг завершён. В сети: " + to_wstring((int)wp));
-        return 0;
-    case WM_REPORT_DONE:
-        busy = false;
-        SendMessageW(gProg, PBM_SETPOS, 0, 0);
-        rebuildView();
-        setStatus(L"Сканирование завершено. Добавлено: " + to_wstring((int)wp) + L", обновлено: " + to_wstring((int)lp));
+        setStatus(L"Ping завершён: в сети " + to_wstring((int)wp) + L" из " + to_wstring((int)lp));
         return 0;
     case WM_UPTIME_DONE:
-        busy = false;
-        SendMessageW(gProg, PBM_SETPOS, 0, 0);
+        setBusy(false);
         rebuildView();
-        setStatus(L"Время работы получено для " + to_wstring((int)wp) + L" из " + to_wstring((int)lp) + L" ПК");
+        setStatus(L"Время работы обновлено: " + to_wstring((int)wp) + L" из " + to_wstring((int)lp));
+        return 0;
+    case WM_REPORT_DONE:
+        setBusy(false);
+        rebuildView();
+        setStatus(L"Загружено репортов: " + to_wstring((int)wp) + L" из " + to_wstring((int)lp));
         return 0;
     case WM_SOCKETS_DONE: {
-        busy = false;
-        SendMessageW(gProg, PBM_SETPOS, 0, 0);
-        auto* msg = (S*)lp;
-        if (msg) { setStatus(*msg); delete msg; }
-        return 0;
-    }
-    case WM_DRVDB_DONE:
-        busy = false;
-        SendMessageW(gProg, PBM_SETPOS, 0, 0);
-        return 0;
-    case WM_AD_DONE: {
-        busy = false;
-        SendMessageW(gProg, PBM_SETPOS, 0, 0);
+        setBusy(false);
+        auto* r = (SocketWebUpdateResult*)lp;
+        reloadSocketCache();
+        refreshSocketsAndDiskTypes();
+        saveDb();
         rebuildView();
-        auto* msg = (S*)lp;
-        if (msg) { setStatus(*msg); delete msg; }
+        if (r) {
+            setStatus(r->summary);
+            MessageBoxW(hw, r->summary.c_str(), L"Обновление базы сокетов", MB_ICONINFORMATION);
+            delete r;
+        }
         return 0;
     }
-    case WM_STATUS: {
-        auto* msg = (S*)lp;
-        if (msg) { setStatus(*msg); delete msg; }
+    case WM_DRVDB_DONE: {
+        setBusy(false);
+        bool ok = (wp != 0);
+        if (ok) {
+            refreshSocketsAndDiskTypes();
+            saveDb();
+            rebuildView();
+        }
+        MessageBoxW(hw, ok ? L"База моделей HDD/SSD успешно обновлена." : L"Не удалось обновить базу HDD/SSD. Подробности в hddssd_update.log.",
+                    L"База HDD/SSD", ok ? MB_ICONINFORMATION : MB_ICONWARNING);
         return 0;
+    }
+    case WM_NOTIFY: {
+        auto* nm = (NMHDR*)lp;
+        if (nm->idFrom == ID_LIST) {
+            if (nm->code == LVN_COLUMNCLICK) {
+                auto* lv = (NMLISTVIEW*)lp;
+                if (gSortCol == lv->iSubItem) gSortAsc = !gSortAsc;
+                else { gSortCol = lv->iSubItem; gSortAsc = true; }
+                updateHeaderSortArrow();
+                rebuildView();
+            } else if (nm->code == NM_DBLCLK) {
+                SendMessageW(hw, WM_COMMAND, ID_CMD_EDIT, 0);
+            } else if (nm->code == NM_RCLICK) {
+                POINT pt; GetCursorPos(&pt);
+                showRowContextMenu(hw, pt);
+            }
+        } else if (nm->hwndFrom == ListView_GetHeader(gList) && nm->code == NM_RCLICK) {
+            POINT pt; GetCursorPos(&pt);
+            POINT cpt = pt;
+            ScreenToClient(nm->hwndFrom, &cpt);
+            HDHITTESTINFO ht{};
+            ht.pt = cpt;
+            int col = (int)SendMessageW(nm->hwndFrom, HDM_HITTEST, 0, (LPARAM)&ht);
+            if (col >= 0) showColumnHeaderMenu(hw, col, pt);
+        }
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(wp);
+        if (id == ID_SEARCH && HIWORD(wp) == EN_CHANGE) {
+            rebuildView();
+            return 0;
+        }
+        if (id == ID_BTN_REP || id == ID_CMD_IMPORT_DIR) {
+            startImportFolder(cfg.reports);
+            return 0;
+        }
+        if (id == ID_BTN_PING) {
+            vector<int> all(gView.begin(), gView.end());
+            startPingRows(all);
+            return 0;
+        }
+        if (id == ID_BTN_UP) {
+            vector<int> all(gView.begin(), gView.end());
+            startUptimeRows(all);
+            return 0;
+        }
+        if (id == ID_BTN_SET) {
+            showSettingsDialog(hw);
+            return 0;
+        }
+        if (id == ID_CMD_ADD) {
+            Pc item(NF);
+            if (showEditDialog(hw, item, true)) {
+                int idx = findByName(item[F_NAME]);
+                if (idx >= 0) db[idx] = item;
+                else db.push_back(item);
+                sortDbByName();
+                saveDb();
+                rebuildView();
+            }
+            return 0;
+        }
+        if (id == ID_CMD_EDIT) {
+            auto sel = selectedDbIndices();
+            if (!sel.empty()) {
+                int idx = sel[0];
+                Pc copy = db[idx];
+                if (showEditDialog(hw, copy, false)) {
+                    db[idx] = copy;
+                    sortDbByName();
+                    saveDb();
+                    rebuildView();
+                }
+            }
+            return 0;
+        }
+        if (id == ID_CMD_DEL) {
+            auto sel = selectedDbIndices();
+            if (!sel.empty() && MessageBoxW(hw, (L"Удалить выбранные записи (" + to_wstring(sel.size()) + L")?").c_str(),
+                                            L"Подтверждение", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                sort(sel.rbegin(), sel.rend());
+                for (int idx : sel) db.erase(db.begin() + idx);
+                saveDb();
+                rebuildView();
+            }
+            return 0;
+        }
+        if (id == ID_CMD_PING_SEL) {
+            startPingRows(selectedDbIndices());
+            return 0;
+        }
+        if (id == ID_CMD_UP_SEL) {
+            startUptimeRows(selectedDbIndices());
+            return 0;
+        }
+        if (id == ID_CMD_RUN_REP) {
+            auto sel = selectedDbIndices();
+            if (!sel.empty()) runCollectReportForHost(db[sel[0]][F_NAME]);
+            return 0;
+        }
+        if (id == ID_CMD_OPEN_REP) {
+            auto sel = selectedDbIndices();
+            if (!sel.empty() && !db[sel[0]][F_FILE].empty()) {
+                fs::path p = fs::path(cfg.reports) / db[sel[0]][F_FILE];
+                ShellExecuteW(hw, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
+        if (id == ID_CMD_COPY_NAME) {
+            auto sel = selectedDbIndices();
+            if (!sel.empty()) copyTextToClipboard(hw, db[sel[0]][F_NAME]);
+            return 0;
+        }
+        if (id == ID_CMD_COPY_IP) {
+            auto sel = selectedDbIndices();
+            if (!sel.empty()) copyTextToClipboard(hw, db[sel[0]][F_IP]);
+            return 0;
+        }
+        if (id == ID_CMD_CLEAR_FILTERS) {
+            SetWindowTextW(gSearch, L"");
+            for (int c = 0; c < NF; c++) gColFilter[c].clear();
+            updateHeaderSortArrow();
+            rebuildView();
+            return 0;
+        }
+        if (id == ID_CMD_IMPORT_FILE) {
+            wchar_t fileBuf[MAX_PATH]{};
+            OPENFILENAMEW ofn{sizeof ofn};
+            ofn.hwndOwner = hw;
+            ofn.lpstrFilter = L"Таблицы (*.xlsx;*.xls;*.csv;*.tsv)\0*.xlsx;*.xls;*.csv;*.tsv\0Все файлы (*.*)\0*.*\0";
+            ofn.lpstrFile = fileBuf;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&ofn)) {
+                int n = importFromSpreadsheet(fileBuf);
+                rebuildView();
+                setStatus(L"Импортировано записей: " + to_wstring(n));
+            }
+            return 0;
+        }
+        if (id == ID_CMD_EXPORT_CSV || id == ID_CMD_EXPORT_XLSX) {
+            bool isXlsx = (id == ID_CMD_EXPORT_XLSX);
+            wchar_t fileBuf[MAX_PATH]{};
+            wcscpy_s(fileBuf, isXlsx ? L"pcbase.xlsx" : L"pcbase.csv");
+            OPENFILENAMEW ofn{sizeof ofn};
+            ofn.hwndOwner = hw;
+            ofn.lpstrFilter = isXlsx ? L"Excel (*.xlsx)\0*.xlsx\0" : L"CSV (*.csv)\0*.csv\0";
+            ofn.lpstrDefExt = isXlsx ? L"xlsx" : L"csv";
+            ofn.lpstrFile = fileBuf;
+            ofn.nMaxFile = MAX_PATH;
+            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+            if (GetSaveFileNameW(&ofn)) {
+                bool ok = isXlsx ? (exportToXlsxViaExcel(fileBuf, gView) || exportToExcelSpreadsheetXml(fileBuf, gView))
+                                 : exportToCsv(fileBuf, gView);
+                setStatus(ok ? (L"Экспортировано в " + fs::path(fileBuf).filename().wstring()) : L"Ошибка экспорта");
+            }
+            return 0;
+        }
+        if (id == ID_CMD_UPD_SOCKETS && !gBusy) {
+            setBusy(true);
+            thread([]() {
+                auto* r = new SocketWebUpdateResult(updateSocketsFromWeb(gMain));
+                PostMessageW(gMain, WM_SOCKETS_DONE, 0, (LPARAM)r);
+            }).detach();
+            return 0;
+        }
+        if (id == ID_CMD_UPD_DRVDB && !gBusy) {
+            setBusy(true);
+            thread([]() {
+                bool ok = drvFetchAndUpdate(gMain);
+                PostMessageW(gMain, WM_DRVDB_DONE, ok ? 1 : 0, 0);
+            }).detach();
+            return 0;
+        }
+        break;
     }
     case WM_CLOSE: {
-        cancelOp = true;
-        WINDOWPLACEMENT wpl{};
-        wpl.length = sizeof wpl;
-        if (GetWindowPlacement(h, &wpl)) {
-            cfg.winMax = (wpl.showCmd == SW_SHOWMAXIMIZED);
-            cfg.winX = wpl.rcNormalPosition.left;
-            cfg.winY = wpl.rcNormalPosition.top;
-            cfg.winW = wpl.rcNormalPosition.right - wpl.rcNormalPosition.left;
-            cfg.winH = wpl.rcNormalPosition.bottom - wpl.rcNormalPosition.top;
+        WINDOWPLACEMENT wp{sizeof wp};
+        if (GetWindowPlacement(hw, &wp)) {
+            cfg.winMax = (wp.showCmd == SW_SHOWMAXIMIZED);
+            cfg.winX = wp.rcNormalPosition.left;
+            cfg.winY = wp.rcNormalPosition.top;
+            cfg.winW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+            cfg.winH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+            saveCfg();
         }
-        saveCfg();
-        saveDb();
-        DestroyWindow(h);
+        DestroyWindow(hw);
         return 0;
     }
     case WM_DESTROY:
-        closeDrvDb();
-        if (gmdb) { sqlite3_close(gmdb); gmdb = nullptr; }
-        if (gsdb) { sqlite3_close(gsdb); gsdb = nullptr; }
-        if (gdb) { sqlite3_close(gdb); gdb = nullptr; }
-        if (gFont) { DeleteObject(gFont); gFont = nullptr; }
+        KillTimer(hw, ID_TIMER_PERIODIC_PING);
         PostQuitMessage(0);
         return 0;
     }
-    return DefWindowProcW(h, msg, wp, lp);
+    return DefWindowProcW(hw, msg, wp, lp);
 }
 
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
-    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES};
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
+    gInst = hInst;
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     loadCfg();
     openSocketDb();
     openMonitorDb();
     initDrvDb();
+
     if (!openDb()) {
-        MessageBoxW(nullptr, L"Не удалось открыть базу данных pcbase.sqlite3 / users.sqlite3", L"pcbase", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Не удалось открыть базу данных pcbase.sqlite3.", L"pcbase", MB_ICONERROR);
         return 1;
     }
     loadDb();
     migrateOldTsv();
 
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof wc;
-    wc.lpfnWndProc = wndProc;
+    WNDCLASSEXW wc{sizeof wc};
+    wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"PcBaseMainWnd";
     wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(1));
     RegisterClassExW(&wc);
 
-    int x = (cfg.winW > 0) ? cfg.winX : CW_USEDEFAULT;
-    int y = (cfg.winH > 0) ? cfg.winY : CW_USEDEFAULT;
-    int w = (cfg.winW > 0) ? cfg.winW : 1280;
-    int h = (cfg.winH > 0) ? cfg.winH : 760;
+    int x = cfg.winW > 200 ? cfg.winX : CW_USEDEFAULT;
+    int y = cfg.winH > 200 ? cfg.winY : CW_USEDEFAULT;
+    int w = cfg.winW > 200 ? cfg.winW : 1280;
+    int h = cfg.winH > 200 ? cfg.winH : 720;
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"pcbase — База ПК",
-                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                                x, y, w, h, nullptr, nullptr, hInst, nullptr);
-    ShowWindow(hwnd, cfg.winMax ? SW_SHOWMAXIMIZED : nCmdShow);
-    UpdateWindow(hwnd);
+    gMain = CreateWindowExW(0, wc.lpszClassName, L"PCBase — Учёт компьютеров",
+        WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr, hInst, nullptr);
+    if (!gMain) return 1;
 
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0)) {
-        TranslateMessage(&m);
-        DispatchMessageW(&m);
+    ShowWindow(gMain, cfg.winMax ? SW_SHOWMAXIMIZED : nCmdShow);
+    UpdateWindow(gMain);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(gMain, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
-    CoUninitialize();
-    return (int)m.wParam;
+
+    closeDrvDb();
+    if (gmdb) sqlite3_close(gmdb);
+    if (gsdb) sqlite3_close(gsdb);
+    if (gdb) sqlite3_close(gdb);
+    WSACleanup();
+    return (int)msg.wParam;
+}
+
+extern "C" int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR, int nCmdShow) {
+    return wWinMain(hInst, hPrev, GetCommandLineW(), nCmdShow);
 }
