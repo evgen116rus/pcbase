@@ -30,17 +30,30 @@ jobs:
         run: |
           set -ex
           windres pcbase.rc -O coff -o pcbase.res
-          g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows \
+          g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -static-libgcc -static-libstdc++ \
             pcbase.cpp pcbase.res -o pcbase.exe \
             -lsqlite3 -lcomctl32 -lcomdlg32 -lole32 -loleaut32 -luuid -lwinhttp -lws2_32 -liphlpapi -lshlwapi -lgdi32 -luser32 -lkernel32
 
       - name: Test report parser
-        shell: bash
+        shell: msys2 {0}
         timeout-minutes: 2
         run: |
-          set -ex
-          timeout 20s ./pcbase.exe --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
-          timeout 20s ./pcbase.exe --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
+          set -x
+          ls -la pcbase.exe tests/report_TESTPC_2024-01-02_03-04-05.txt tests/report_TESTPC.expected
+
+          set +e
+          ./pcbase.exe --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
+          rc=$?
+          set -e
+          echo "pcbase exit code (run 1): $rc"
+          [ "$rc" -eq 0 ]
+
+          set +e
+          ./pcbase.exe --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
+          rc=$?
+          set -e
+          echo "pcbase exit code (run 2): $rc"
+          [ "$rc" -eq 0 ]
 
           tr -d '\r' < dump.txt > got.txt
           tr -d '\r' < tests/report_TESTPC.expected > expected.txt
