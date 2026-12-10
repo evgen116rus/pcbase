@@ -1,7 +1,5 @@
 // pcbase.cpp - база компьютеров из репортов AIDA64, графический интерфейс (Win32, C++17)
 // Сборка: см. .github/workflows/build.yml
-#define UNICODE
-#define _UNICODE
 #include "sqlite3.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -34,6 +32,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include <cmath> // Добавлена для использования hypot
 
 using namespace std;
 namespace fs = std::filesystem;
