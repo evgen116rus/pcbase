@@ -3293,7 +3293,8 @@ Pc parseReport(const fs::path& path) {
     return r;
 }
 
-static int dumpReportCli(const fs::path& inReport, const fs::path& outFile) {
+static int dumpReportCli(const fs::path& inReport, const fs::path& outFile, int argc, wchar_t** argv) {
+ {
     auto writeOut = [&](const S& txt) {
         ofstream f(outFile, ios::binary);
         f << toUtf8(txt);
@@ -3306,10 +3307,14 @@ static int dumpReportCli(const fs::path& inReport, const fs::path& outFile) {
         fflush(stderr);
         return 2;
     }
-        loadCfg();
+            loadCfg();
     bool offline = false;
-    for (int i = 1; i < argc; i++)
-        if (wcscmp(argv[i], L"--offline") == 0) offline = true;
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--offline") == 0) {
+            offline = true;
+            break;
+        }
+    }
     if (!offline) {
         openSocketDb();
         openMonitorDb();
@@ -3336,7 +3341,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
             // cmdLine не содержит имя программы: "--dump report.txt dump.txt"
             // => argv[0] = "--dump", argv[1] = репорт, argv[2] = выходной файл
             if (argc >= 3 && wcscmp(argv[0], L"--dump") == 0) {
-                int rc = dumpReportCli(fs::path(argv[1]), fs::path(argv[2]));
+                                int rc = dumpReportCli(fs::path(argv[1]), fs::path(argv[2]), wcsstr(cmdLine, L"--offline") != nullptr);
+
                 LocalFree(argv);
                 return rc;
             }
