@@ -1,5 +1,11 @@
 // pcbase.cpp - база компьютеров из репортов AIDA64, графический интерфейс (Win32, C++17)
 // Сборка: см. .github/workflows/build.yml
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
 #include "sqlite3.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -3317,13 +3323,15 @@ static int dumpReportCli(const fs::path& inReport, const fs::path& outFile) {
 }
 
 // В функции wWinMain уберите неиспользуемые параметры
-int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow) {
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine && *cmdLine) {
         int argc = 0;
         wchar_t** argv = CommandLineToArgvW(cmdLine, &argc);
         if (argv) {
-            if (argc >= 4 && wcscmp(argv[1], L"--dump") == 0) {
-                int rc = dumpReportCli(fs::path(argv[2]), fs::path(argv[3]));
+            // cmdLine не содержит имя программы: "--dump report.txt dump.txt"
+            // => argv[0] = "--dump", argv[1] = репорт, argv[2] = выходной файл
+            if (argc >= 3 && wcscmp(argv[0], L"--dump") == 0) {
+                int rc = dumpReportCli(fs::path(argv[1]), fs::path(argv[2]));
                 LocalFree(argv);
                 return rc;
             }
