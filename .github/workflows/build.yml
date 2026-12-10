@@ -1,0 +1,78 @@
+name: Build and Test pcbase
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-sqlite3
+
+      - name: Compile resources and binary
+        shell: msys2 {0}
+        run: |
+          set -ex
+          windres pcbase.rc -O coff -o pcbase.res
+          g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -static-libgcc -static-libstdc++ \
+            pcbase.cpp pcbase.res -o pcbase.exe \
+            -lsqlite3 -lcomctl32 -lcomdlg32 -lole32 -loleaut32 -luuid -lwinhttp -lws2_32 -liphlpapi -lshlwapi -lgdi32 -luser32 -lkernel32
+
+      - name: Test report parser
+        shell: msys2 {0}
+        timeout-minutes: 5  # Увеличиваем время таймаута
+        run: |
+          set -x
+          ls -la pcbase.exe tests/report_TESTPC_2024-01-02_03-04-05.txt tests/report_TESTPC.expected
+
+          set +e
+          ./pcbase.exe --offline --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
+          rc=$?
+          set -e
+          echo "pcbase exit code (run 1): $rc"
+          [ "$rc" -eq 0 ]
+
+          set +e
+          ./pcbase.exe --offline --dump tests/report_TESTPC_2024-01-02_03-04-05.txt dump.txt
+          rc=$?
+          set -e
+          echo "pcbase exit code (run 2): $rc"
+          [ "$rc" -eq 0 ]
+
+          tr -d '\r' < dump.txt > got.txt
+          tr -d '\r' < tests/report_TESTPC.expected > expected.txt
+
+          cat got.txt
+
+          fail=0
+          while IFS= read -r line || [ -n "$line" ]; do
+            [ -z "$line" ] && continue
+            grep -qxF -- "$line" got.txt || {
+              echo "НЕТ СТРОКИ: $line"
+              fail=1
+            }
+          done < expected.txt
+
+          exit $fail
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pcbase-windows-x64
+          path: pcbase.exe
