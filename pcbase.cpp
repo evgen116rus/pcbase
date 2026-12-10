@@ -3306,11 +3306,16 @@ static int dumpReportCli(const fs::path& inReport, const fs::path& outFile) {
         fflush(stderr);
         return 2;
     }
-    loadCfg();
-    openSocketDb();
-    openMonitorDb();
-    S drvErr;
-    initDrvDb(&drvErr);
+        loadCfg();
+    bool offline = false;
+    for (int i = 1; i < argc; i++)
+        if (wcscmp(argv[i], L"--offline") == 0) offline = true;
+    if (!offline) {
+        openSocketDb();
+        openMonitorDb();
+        S drvErr;
+        initDrvDb(&drvErr);
+    }
     Pc p = parseReport(inReport);
     S out;
     for (int i = 0; i < NF; i++) {
