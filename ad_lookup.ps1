@@ -8,8 +8,8 @@
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
-$AdServer = "s05.kamaz.org"
-$SearchBase = "dc=kamaz,dc=org"
+$AdServer = ""
+$SearchBase = ""
 
 function Format-AdUserObject {
     param($user)
