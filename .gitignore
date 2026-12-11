@@ -1,0 +1,36 @@
+# Build artifacts
+obj/
+*.exe
+*.o
+*.res
+*.tmp
+
+# Databases (local data)
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Archives / releases
+*.zip
+
+# Sample reports and user data
+report_*.txt
+sockets_urls.txt
+exceptions.txt
+pcbase.ini
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Third-party (download separately)
+third_party/
+
+# User config and reports
+pcbase.ini
+reports/
+
+# OS
+Thumbs.db
+.DS_Store
